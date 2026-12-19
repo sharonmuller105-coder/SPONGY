@@ -31,13 +31,15 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/about - About SPONGY\n"
         "/status - Check bot status\n"
         "/dog - Random dog picture 🐶\n"
-        "/cat - Random cat picture 🐱"
+        "/cat - Random cat picture 🐱\n"
+        "/meme - Random meme 😂"
     )
 
 
 async def about(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "SPONGY is a multipurpose entertainment and group management bot! 🔥"
+        "SPONGY is a multipurpose entertainment "
+        "and group management bot! 🔥"
     )
 
 
@@ -87,6 +89,36 @@ async def cat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+async def meme(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        response = requests.get(
+            "https://meme-api.com/gimme",
+            timeout=15
+        )
+        response.raise_for_status()
+
+        data = response.json()
+
+        if data.get("nsfw") or data.get("spoiler"):
+            await update.message.reply_text(
+                "Couldn't find a suitable meme. Try again!"
+            )
+            return
+
+        image_url = data["url"]
+
+        await update.message.reply_photo(
+            photo=image_url,
+            caption="😂 SPONGY MEME DELIVERY!"
+        )
+
+    except Exception:
+        logging.exception("Meme error")
+        await update.message.reply_text(
+            "Couldn't fetch a meme. Try again!"
+        )
+
+
 def main():
     if not TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is missing!")
@@ -99,6 +131,7 @@ def main():
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("dog", dog))
     app.add_handler(CommandHandler("cat", cat))
+    app.add_handler(CommandHandler("meme", meme))
 
     print("🔥 SPONGY IS ONLINE!")
 
