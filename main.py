@@ -1,1018 +1,731 @@
 
-
 import os
 import re
 import html
+import json
+import time
 import random
-import logging
 import sqlite3
 import asyncio
-import time
+import logging
 import requests
 
 from datetime import datetime, timedelta, timezone
 
-from telegram import Update, ChatPermissions
+from telegram import (
+    Update, ChatPermissions, InlineKeyboardButton,
+    InlineKeyboardMarkup
+)
 from telegram.constants import ChatType, ParseMode
 from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    ContextTypes,
-    filters
+    Application, CommandHandler, MessageHandler,
+    CallbackQueryHandler, ContextTypes, filters
 )
 
 # ==========================================================
-# SPONGY V3 CONFIGURATION
+# SPONGY V4 - THE BEAST UPDATE
 # ==========================================================
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-OWNER_ID = os.getenv("SPONGY_OWNER_ID")
+OWNER_ID = int(os.getenv("SPONGY_OWNER_ID", "0") or 0)
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 DB_FILE = "spongy.db"
 
+GROUP_TYPES = (ChatType.GROUP, ChatType.SUPERGROUP)
 WARN_LIMIT = 3
-AUTO_MUTE_MINUTES = 60
 FLOOD_WINDOW = 8
 FLOOD_LIMIT = 5
-REPEAT_LIMIT = 3
-
-GROUP_TYPES = (ChatType.GROUP, ChatType.SUPERGROUP)
 
 LINK_RE = re.compile(
     r"(?i)(https?://\S+|www\.\S+|t\.me/\S+|"
-    r"telegram\.me/\S+|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?)"
+    r"(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?)"
 )
 
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO
+    filename="spongy.log",
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
 )
-
 logger = logging.getLogger("SPONGY")
-
 
 # ==========================================================
 # DATABASE
 # ==========================================================
 
-def connect_db():
-    db = sqlite3.connect(DB_FILE, timeout=20)
-    db.execute("PRAGMA journal_mode=WAL")
-    return db
+def db():
+    con = sqlite3.connect(DB_FILE, timeout=30)
+    con.execute("PRAGMA journal_mode=WAL")
+    return con
 
 
-def init_database():
-    with connect_db() as db:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS members (
-                chat_id INTEGER,
-                user_id INTEGER,
-                username TEXT,
-                first_name TEXT,
-                warns INTEGER DEFAULT 0,
-                PRIMARY KEY(chat_id, user_id)
-            )
-        """)
+def init_db():
+    with db() as con:
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS members(
+            chat_id INTEGER,
+            user_id INTEGER,
+            username TEXT,
+            name TEXT,
+            warns INTEGER DEFAULT 0,
+            messages INTEGER DEFAULT 0,
+            PRIMARY KEY(chat_id,user_id)
+        )""")
 
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS settings (
-                chat_id INTEGER PRIMARY KEY,
-                antilink INTEGER DEFAULT 0,
-                antispam INTEGER DEFAULT 0,
-                welcome INTEGER DEFAULT 1,
-                welcome_text TEXT DEFAULT '',
-                rules TEXT DEFAULT
-                'Be respectful. No spam or unwanted links.'
-            )
-        """)
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS settings(
+            chat_id INTEGER PRIMARY KEY,
+            antilink INTEGER DEFAULT 0,
+            antispam INTEGER DEFAULT 0,
+            welcome INTEGER DEFAULT 1,
+            welcome_text TEXT DEFAULT '',
+            rules TEXT DEFAULT 'Be respectful. No spam.',
+            antiraid INTEGER DEFAULT 0,
+            verify INTEGER DEFAULT 0
+        )""")
 
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS message_log (
-                chat_id INTEGER,
-                user_id INTEGER,
-                message_time REAL,
-                body TEXT
-            )
-        """)
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS chats(
+            chat_id INTEGER PRIMARY KEY,
+            title TEXT
+        )""")
 
-        db.commit()
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS message_log(
+            chat_id INTEGER,
+            user_id INTEGER,
+            stamp REAL,
+            body TEXT
+        )""")
+
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS suggestions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER,
+            user_id INTEGER,
+            suggestion TEXT,
+            stamp TEXT
+        )""")
+
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS birthdays(
+            user_id INTEGER,
+            chat_id INTEGER,
+            day INTEGER,
+            month INTEGER,
+            name TEXT,
+            PRIMARY KEY(user_id,chat_id)
+        )""")
+
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS faqs(
+            chat_id INTEGER,
+            question TEXT,
+            answer TEXT
+        )""")
+
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS globalbans(
+            user_id INTEGER PRIMARY KEY,
+            reason TEXT
+        )""")
+
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS scheduled(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER,
+            run_at REAL,
+            message TEXT,
+            sent INTEGER DEFAULT 0
+        )""")
+
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS bot_settings(
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )""")
+
+        con.commit()
 
 
 def save_member(chat_id, user):
     if not user or user.is_bot:
         return
 
-    with connect_db() as db:
-        db.execute("""
-            INSERT INTO members
-            (chat_id, user_id, username, first_name)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(chat_id, user_id)
-            DO UPDATE SET
-                username=excluded.username,
-                first_name=excluded.first_name
+    with db() as con:
+        con.execute("""
+        INSERT INTO members(chat_id,user_id,username,name)
+        VALUES(?,?,?,?)
+        ON CONFLICT(chat_id,user_id) DO UPDATE SET
+        username=excluded.username,name=excluded.name
         """, (
-            chat_id,
-            user.id,
-            user.username or "",
+            chat_id, user.id, user.username or "",
             user.first_name or ""
         ))
 
-
-def get_members(chat_id):
-    with connect_db() as db:
-        return db.execute("""
-            SELECT user_id, username, first_name
-            FROM members
-            WHERE chat_id=?
-        """, (chat_id,)).fetchall()
-
-
-def add_warning(chat_id, user):
-    with connect_db() as db:
-        db.execute("""
-            INSERT OR IGNORE INTO members
-            (chat_id, user_id, username, first_name, warns)
-            VALUES (?, ?, ?, ?, 0)
-        """, (
-            chat_id,
-            user.id,
-            user.username or "",
-            user.first_name or ""
-        ))
-
-        db.execute("""
-            UPDATE members
-            SET warns=warns+1
-            WHERE chat_id=? AND user_id=?
-        """, (chat_id, user.id))
-
-        result = db.execute("""
-            SELECT warns FROM members
-            WHERE chat_id=? AND user_id=?
-        """, (chat_id, user.id)).fetchone()
-
-        return result[0] if result else 0
-
-
-def reset_warnings(chat_id, user_id):
-    with connect_db() as db:
-        db.execute("""
-            UPDATE members SET warns=0
-            WHERE chat_id=? AND user_id=?
-        """, (chat_id, user_id))
+        con.execute("""
+        INSERT OR IGNORE INTO chats(chat_id,title)
+        VALUES(?,?)
+        """, (chat_id, str(chat_id)))
 
 
 def get_setting(chat_id):
-    with connect_db() as db:
-        row = db.execute("""
-            SELECT antilink, antispam, welcome,
-                   welcome_text, rules
-            FROM settings WHERE chat_id=?
-        """, (chat_id,)).fetchone()
-
-    if not row:
-        return {
-            "antilink": 0,
-            "antispam": 0,
-            "welcome": 1,
-            "welcome_text": "",
-            "rules": "Be respectful. No spam or unwanted links."
-        }
-
-    return dict(zip(
-        ("antilink", "antispam", "welcome",
-         "welcome_text", "rules"),
-        row
-    ))
-
-
-def update_setting(chat_id, key, value):
-    allowed = {
-        "antilink", "antispam", "welcome",
-        "welcome_text", "rules"
+    defaults = {
+        "antilink": 0,
+        "antispam": 0,
+        "welcome": 1,
+        "welcome_text": "",
+        "rules": "Be respectful. No spam.",
+        "antiraid": 0,
+        "verify": 0
     }
 
+    with db() as con:
+        row = con.execute(
+            "SELECT * FROM settings WHERE chat_id=?",
+            (chat_id,)
+        ).fetchone()
+
+        if not row:
+            con.execute(
+                "INSERT OR IGNORE INTO settings(chat_id) VALUES(?)",
+                (chat_id,)
+            )
+            return defaults
+
+        columns = [x[1] for x in con.execute(
+            "PRAGMA table_info(settings)"
+        ).fetchall()]
+
+        return dict(zip(columns, row))
+
+
+def set_setting(chat_id, key, value):
+    allowed = {
+        "antilink", "antispam", "welcome",
+        "welcome_text", "rules", "antiraid", "verify"
+    }
     if key not in allowed:
         return
 
-    with connect_db() as db:
-        db.execute(
+    with db() as con:
+        con.execute(
             "INSERT OR IGNORE INTO settings(chat_id) VALUES(?)",
             (chat_id,)
         )
-        db.execute(
+        con.execute(
             f"UPDATE settings SET {key}=? WHERE chat_id=?",
             (value, chat_id)
         )
 
 
-def log_message(chat_id, user_id, body, now):
-    with connect_db() as db:
-        db.execute("""
-            DELETE FROM message_log
-            WHERE chat_id=? AND message_time<?
-        """, (chat_id, now - 15))
-
-        db.execute("""
-            INSERT INTO message_log
-            VALUES (?, ?, ?, ?)
-        """, (chat_id, user_id, now, body[:500]))
-
-        result = db.execute("""
-            SELECT COUNT(*), COUNT(DISTINCT body)
-            FROM message_log
-            WHERE chat_id=? AND user_id=?
-            AND message_time>=?
-        """, (chat_id, user_id, now - FLOOD_WINDOW)).fetchone()
-
-        return result[0], result[1]
+def add_warning(chat_id, user):
+    save_member(chat_id, user)
+    with db() as con:
+        con.execute("""
+        UPDATE members SET warns=warns+1
+        WHERE chat_id=? AND user_id=?
+        """, (chat_id, user.id))
+        return con.execute("""
+        SELECT warns FROM members
+        WHERE chat_id=? AND user_id=?
+        """, (chat_id, user.id)).fetchone()[0]
 
 
-# ==========================================================
-# GENERAL HELPERS
-# ==========================================================
-
-async def fetch_json(url):
-    def request():
-        response = requests.get(url, timeout=15)
-        response.raise_for_status()
-        return response.json()
-
-    return await asyncio.to_thread(request)
+def reset_warns(chat_id, user_id):
+    with db() as con:
+        con.execute("""
+        UPDATE members SET warns=0
+        WHERE chat_id=? AND user_id=?
+        """, (chat_id, user_id))
 
 
-async def reply_error(update, message="Something went wrong."):
-    if update.effective_message:
-        await update.effective_message.reply_text(message)
+def owner_only(update):
+    return bool(
+        OWNER_ID and update.effective_user
+        and update.effective_user.id == OWNER_ID
+    )
 
 
-async def is_group_admin(update, context, silent=False):
-    chat = update.effective_chat
-    user = update.effective_user
+def is_group(update):
+    return bool(
+        update.effective_chat
+        and update.effective_chat.type in GROUP_TYPES
+    )
 
-    if not chat or chat.type not in GROUP_TYPES or not user:
-        if not silent:
-            await reply_error(update, "This command only works in groups.")
+
+async def is_admin(update, context):
+    if not is_group(update):
         return False
-
     try:
-        member = await context.bot.get_chat_member(chat.id, user.id)
-        return member.status in ("administrator", "creator")
-
-    except Exception:
-        logger.exception("Admin verification failed")
-        if not silent:
-            await reply_error(update, "Couldn't verify admin permissions.")
-        return False
-
-
-async def bot_can_delete(chat_id, context):
-    try:
-        member = await context.bot.get_chat_member(
-            chat_id, context.bot.id
+        m = await context.bot.get_chat_member(
+            update.effective_chat.id,
+            update.effective_user.id
         )
-
-        return (
-            member.status == "creator"
-            or (
-                member.status == "administrator"
-                and member.can_delete_messages
-            )
-        )
-
+        return m.status in ("administrator", "creator")
     except Exception:
         return False
 
 
-async def get_target(update, context):
-    message = update.effective_message
+async def require_admin(update, context):
+    if not await is_admin(update, context):
+        await update.effective_message.reply_text(
+            "🚫 This command is for group administrators."
+        )
+        return False
+    return True
 
-    if message.reply_to_message and message.reply_to_message.from_user:
-        return message.reply_to_message.from_user
+
+async def target_user(update, context):
+    msg = update.effective_message
+
+    if msg.reply_to_message and msg.reply_to_message.from_user:
+        return msg.reply_to_message.from_user
 
     if context.args and context.args[0].isdigit():
         try:
-            member = await context.bot.get_chat_member(
+            m = await context.bot.get_chat_member(
                 update.effective_chat.id,
                 int(context.args[0])
             )
-            return member.user
+            return m.user
         except Exception:
             pass
 
-    await reply_error(
-        update,
+    await msg.reply_text(
         "Reply to a user's message or provide their numeric Telegram ID."
     )
     return None
 
 
+async def fetch_json(url):
+    def get():
+        r = requests.get(url, timeout=15)
+        r.raise_for_status()
+        return r.json()
+    return await asyncio.to_thread(get)
+
+
 # ==========================================================
-# BASIC COMMANDS
+# BASIC AND HELP
 # ==========================================================
 
 async def start(update, context):
     await update.effective_message.reply_text(
-        "🔥 WELCOME TO SPONGY V3!\n\n"
-        "Your multipurpose entertainment and group "
-        "management bot is online.\n\n"
-        "Use /help to explore my features."
+        "👑 WELCOME TO SPONGY V4!\n\n"
+        "The Beast Update is here.\n"
+        "Administration • Entertainment • Games • Protection\n\n"
+        "Use /help to explore the command centre."
     )
 
 
 async def help_command(update, context):
-    await update.effective_message.reply_text(
-        "🔥 SPONGY V3 COMMAND CENTRE 🔥\n\n"
+    text = """
+👑 SPONGY V4 COMMAND CENTRE
 
-        "📌 BASIC\n"
-        "/start - Start SPONGY\n"
-        "/help - Show commands\n"
-        "/about - About SPONGY\n"
-        "/status - Bot status\n\n"
+📌 BASIC
+/start
+/help
+/list
+/about
+/status
 
-        "🎭 ENTERTAINMENT\n"
-        "/meme /gif /joke /fact /quote\n"
-        "/truth /dare /8ball\n\n"
+🐾 IMAGES
+/dog
+/cat
+/fox
+/bird
+/anime
+/waifu
 
-        "🐾 IMAGES\n"
-        "/dog /cat /fox /bird /anime /waifu\n\n"
+🎭 ENTERTAINMENT
+/meme
+/gif
+/joke
+/fact
+/quote
+/truth
+/dare
+/8ball
 
-        "😂 FUN\n"
-        "/slap /hug /kiss /pat /kill /ship\n\n"
+😂 FUN
+/slap
+/hug
+/kiss
+/pat
+/kill
+/ship
+/roast
+/compliment
 
-        "🛡 MODERATION\n"
-        "/kick /ban /unban ID\n"
-        "/mute [minutes] /unmute\n"
-        "/warn /resetwarns\n"
-        "/promote /demote /admins\n"
-        "/tagall /del /purge\n\n"
+🎮 GAMES
+/guess
+/rps
+/quiz
 
-        "⚙ GROUP SETTINGS\n"
-        "/antilink on|off\n"
-        "/antispam on|off\n"
-        "/welcome on|off\n"
-        "/setwelcome message\n"
-        "/rules /setrules text\n"
-        "/settings\n\n"
+🛡 MODERATION
+/kick
+/ban
+/unban
+/mute
+/unmute
+/warn
+/resetwarns
+/promote
+/demote
+/admins
+/tagall
+/del
+/purge
 
-        "🔧 UTILITIES\n"
-        "/id /info /ping /owner /report\n\n"
+⚙ GROUP PROTECTION
+/antilink on|off
+/antispam on|off
+/antiraid on|off
+/verify on|off
+/welcome on|off
+/setwelcome
+/rules
+/setrules
+/settings
 
-        "SPONGY V3 — WHATSAPP IS THE DESTINATION 👑"
-    )
+📊 STATISTICS
+/stats
+/rank
+/leaderboard
+
+💬 COMMUNITY
+/suggest
+/poll
+/faq
+/setfaq
+/ask
+
+🎂 AUTOMATION
+/birthday
+/birthdays
+/schedule
+
+👑 OWNER
+/owner
+/ownerpanel
+/broadcast
+/maintenance
+/logs
+/backup
+/globalban
+/globalunban
+
+🔧 UTILITIES
+/id
+/info
+/ping
+/report
+
+SPONGY V4 — THE BEAST UPDATE 🔥
+"""
+    await update.effective_message.reply_text(text)
+
+
+async def list_command(update, context):
+    await help_command(update, context)
 
 
 async def about(update, context):
     await update.effective_message.reply_text(
-        "SPONGY is a multipurpose entertainment, "
-        "group protection and management project. 🔥"
+        "SPONGY is a multipurpose group-management, "
+        "entertainment and automation bot. 👑"
     )
 
 
 async def status(update, context):
     await update.effective_message.reply_text(
-        "✅ SPONGY V3 is online and responding!"
+        "✅ SPONGY V4 is online!"
     )
 
 
 # ==========================================================
-# RANDOM IMAGES
+# OWNER COMMANDS
 # ==========================================================
 
-async def send_image(update, url, caption):
-    await update.effective_message.reply_photo(
-        photo=url,
-        caption=caption
-    )
-
-
-async def image_command(update, url, path, caption):
-    try:
-        data = await fetch_json(url)
-
-        value = data
-        for part in path.split("."):
-            value = int(value) if False else value
-            value = value[int(part)] if part.isdigit() else value[part]
-
-        await send_image(update, value, caption)
-
-    except Exception:
-        logger.exception("Image command failed")
-        await reply_error(update, "Couldn't fetch that picture. Try again later.")
-
-
-async def dog(update, context):
-    await image_command(
-        update,
-        "https://dog.ceo/api/breeds/image/random",
-        "message", "🐶 Random dog picture!"
-    )
-
-
-async def cat(update, context):
-    await image_command(
-        update,
-        "https://api.thecatapi.com/v1/images/search",
-        "0.url", "🐱 Random cat picture!"
-    )
-
-
-async def fox(update, context):
-    await image_command(
-        update,
-        "https://randomfox.ca/floof/",
-        "image", "🦊 Random fox picture!"
-    )
-
-
-async def bird(update, context):
-    await image_command(
-        update,
-        "https://some-random-api.com/animal/bird",
-        "image", "🐦 Random bird picture!"
-    )
-
-
-async def anime(update, context):
-    await image_command(
-        update,
-        "https://nekos.best/api/v2/neko",
-        "results.0.url", "🌸 Anime picture!"
-    )
-
-
-async def waifu(update, context):
-    await image_command(
-        update,
-        "https://api.waifu.pics/sfw/waifu",
-        "url", "✨ Anime character!"
-    )
-
-
-# ==========================================================
-# ENTERTAINMENT
-# ==========================================================
-
-async def meme(update, context):
-    try:
-        data = await fetch_json("https://meme-api.com/gimme")
-
-        if data.get("nsfw") or data.get("spoiler"):
-            await reply_error(update, "That meme wasn't suitable. Try again!")
-            return
-
-        await send_image(update, data["url"], "😂 SPONGY MEME DELIVERY!")
-
-    except Exception:
-        logger.exception("Meme error")
-        await reply_error(update, "Couldn't fetch a meme.")
-
-
-async def gif(update, context):
-    try:
-        data = await fetch_json("https://api.waifu.pics/sfw/wave")
-
-        await update.effective_message.reply_animation(
-            animation=data["url"],
-            caption="🎞 SPONGY GIF DELIVERY!"
-        )
-
-    except Exception:
-        logger.exception("GIF error")
-        await reply_error(update, "Couldn't fetch a GIF.")
-
-
-async def joke(update, context):
-    try:
-        data = await fetch_json(
-            "https://v2.jokeapi.dev/joke/Any?safe-mode"
-        )
-
-        result = (
-            data["joke"]
-            if data["type"] == "single"
-            else data["setup"] + "\n\n" + data["delivery"]
-        )
-
-        await update.effective_message.reply_text("😂 " + result)
-
-    except Exception:
-        logger.exception("Joke error")
-        await reply_error(update, "Couldn't fetch a joke.")
-
-
-async def fact(update, context):
-    try:
-        data = await fetch_json(
-            "https://uselessfacts.jsph.pl/api/v2/facts/random?language=en"
-        )
-
-        await update.effective_message.reply_text(
-            "🧠 DID YOU KNOW?\n\n" + data["text"]
-        )
-
-    except Exception:
-        logger.exception("Fact error")
-        await reply_error(update, "Couldn't fetch a fact.")
-
-
-async def quote(update, context):
-    try:
-        data = await fetch_json("https://zenquotes.io/api/random")
-
-        await update.effective_message.reply_text(
-            "💭 " + data[0]["q"] + "\n\n— " + data[0]["a"]
-        )
-
-    except Exception:
-        logger.exception("Quote error")
-        await reply_error(update, "Couldn't fetch a quote.")
-
-
-TRUTHS = [
-    "What is your biggest fear?",
-    "Who was your first crush?",
-    "What's the biggest lie you've ever told?",
-    "What is one secret you've never shared?",
-    "Who in this group makes you laugh the most?",
-    "What's your most embarrassing moment?",
-    "Have you ever pretended to like someone?"
-]
-
-DARES = [
-    "Send your funniest selfie.",
-    "Talk like a robot for five minutes.",
-    "Send three random emojis.",
-    "Let the group choose your profile picture for ten minutes.",
-    "Say something nice about the person above you.",
-    "Send your best joke.",
-    "Write your name backwards."
-]
-
-
-async def truth(update, context):
+async def owner(update, context):
     await update.effective_message.reply_text(
-        "🔥 TRUTH:\n\n" + random.choice(TRUTHS)
+        "👑 SPONGY CREATOR 👑\n\n"
+        "𝕷𝖔𝖗𝖉 𝕾𝖕𝖔𝖓𝖌𝖊𝕭𝖔𝖇\n\n"
+        "『 THE LORD BEHIND SPONGY 』\n"
+        "🔥 Creator • Founder • Master"
     )
 
 
-async def dare(update, context):
+async def ownerpanel(update, context):
+    if not owner_only(update):
+        return await update.effective_message.reply_text("Owner only.")
     await update.effective_message.reply_text(
-        "😈 DARE:\n\n" + random.choice(DARES)
+        "👑 SPONGY OWNER PANEL\n\n"
+        "/broadcast message\n"
+        "/maintenance on|off\n"
+        "/logs\n"
+        "/backup\n"
+        "/globalban USER_ID reason\n"
+        "/globalunban USER_ID"
     )
 
 
-async def eightball(update, context):
-    answers = [
-        "Absolutely yes! ✅",
-        "Definitely not. ❌",
-        "Maybe. 🤔",
-        "The future is uncertain.",
-        "Ask again later.",
-        "Without a doubt!",
-        "My answer is no.",
-        "It looks promising!"
-    ]
-
-    if not context.args:
-        await reply_error(
-            update, "🎱 Ask me a question! Example: /8ball Will I win?"
-        )
+async def broadcast(update, context):
+    if not owner_only(update):
         return
+    message = " ".join(context.args).strip()
+    if not message:
+        return await update.effective_message.reply_text(
+            "Usage: /broadcast Your announcement"
+        )
+
+    with db() as con:
+        chats = con.execute("SELECT chat_id FROM chats").fetchall()
+
+    sent = 0
+    failed = 0
+    for (chat_id,) in chats:
+        try:
+            await context.bot.send_message(chat_id, message)
+            sent += 1
+        except Exception:
+            failed += 1
 
     await update.effective_message.reply_text(
-        "🎱 " + random.choice(answers)
+        f"📢 Broadcast finished.\nSent: {sent}\nFailed: {failed}"
     )
 
 
-# ==========================================================
-# FUN COMMANDS
-# ==========================================================
-
-async def fun_action(update, context, action, verb):
-    message = update.effective_message
-
-    if message.reply_to_message and message.reply_to_message.from_user:
-        target = message.reply_to_message.from_user.first_name
-    else:
-        target = " ".join(context.args)
-
-    if not target:
-        await reply_error(
-            update, f"Reply to someone or use /{action} name."
+async def maintenance(update, context):
+    if not owner_only(update):
+        return
+    if not context.args or context.args[0] not in ("on", "off"):
+        return await update.effective_message.reply_text(
+            "Usage: /maintenance on or /maintenance off"
         )
-        return
-
-    await message.reply_text(
-        f"{verb} {html.escape(target)}! 😂",
-        parse_mode=ParseMode.HTML
-    )
-
-
-async def slap(u, c):
-    await fun_action(u, c, "slap", "👋 Slaps")
-
-
-async def hug(u, c):
-    await fun_action(u, c, "hug", "🤗 Hugs")
-
-
-async def kiss(u, c):
-    await fun_action(u, c, "kiss", "😘 Gives a fictional kiss to")
-
-
-async def pat(u, c):
-    await fun_action(u, c, "pat", "🫳 Pats")
-
-
-async def kill(u, c):
-    await fun_action(u, c, "kill", "🎮 Fictionally defeats")
-
-
-async def ship(update, context):
-    if update.effective_chat.type not in GROUP_TYPES:
-        await reply_error(update, "Use /ship in a group.")
-        return
-
-    members = get_members(update.effective_chat.id)
-
-    if len(members) < 2:
-        await reply_error(update, "I need at least two recorded members!")
-        return
-
-    first, second = random.sample(members, 2)
-
-    name1 = first[2] or first[1] or str(first[0])
-    name2 = second[2] or second[1] or str(second[0])
-
+    with db() as con:
+        con.execute("""
+        INSERT INTO bot_settings(key,value) VALUES('maintenance',?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """, (context.args[0],))
     await update.effective_message.reply_text(
-        "💘 SPONGY LOVE CALCULATOR 💘\n\n"
-        f"{name1} ❤️ {name2}\n\n"
-        f"Compatibility: {random.randint(1, 100)}%"
+        "🔧 Maintenance " + context.args[0].upper()
     )
+
+
+async def logs_command(update, context):
+    if not owner_only(update):
+        return
+    try:
+        with open("spongy.log", "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 12000))
+            data = f.read()
+        await update.effective_message.reply_document(
+            document=data, filename="spongy.log"
+        )
+    except Exception:
+        await update.effective_message.reply_text("No logs available.")
+
+
+async def backup(update, context):
+    if not owner_only(update):
+        return
+    try:
+        await update.effective_message.reply_document(
+            document=open(DB_FILE, "rb"),
+            filename="spongy_backup.db"
+        )
+    except Exception:
+        await update.effective_message.reply_text("Backup failed.")
+
+
+async def globalban(update, context):
+    if not owner_only(update):
+        return
+    if not context.args or not context.args[0].isdigit():
+        return await update.effective_message.reply_text(
+            "Usage: /globalban USER_ID reason"
+        )
+    uid = int(context.args[0])
+    reason = " ".join(context.args[1:]) or "No reason supplied"
+    with db() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO globalbans VALUES(?,?)",
+            (uid, reason)
+        )
+    await update.effective_message.reply_text(
+        f"🌍 User {uid} added to global ban list."
+    )
+
+
+async def globalunban(update, context):
+    if not owner_only(update):
+        return
+    if not context.args or not context.args[0].isdigit():
+        return await update.effective_message.reply_text(
+            "Usage: /globalunban USER_ID"
+        )
+    with db() as con:
+        con.execute(
+            "DELETE FROM globalbans WHERE user_id=?",
+            (int(context.args[0]),)
+        )
+    await update.effective_message.reply_text("Global ban removed.")
 
 
 # ==========================================================
 # GROUP SETTINGS
 # ==========================================================
 
-async def setting_command(update, context, key, label):
-    if not await is_group_admin(update, context):
+async def toggle_setting(update, context, key, label):
+    if not await require_admin(update, context):
         return
-
-    if not context.args or context.args[0].lower() not in ("on", "off"):
-        await reply_error(update, f"Usage: /{key} on or /{key} off")
-        return
-
-    enabled = int(context.args[0].lower() == "on")
-
-    update_setting(update.effective_chat.id, key, enabled)
-
+    if not context.args or context.args[0] not in ("on", "off"):
+        return await update.effective_message.reply_text(
+            f"Usage: /{key} on or /{key} off"
+        )
+    value = int(context.args[0] == "on")
+    set_setting(update.effective_chat.id, key, value)
     await update.effective_message.reply_text(
-        f"✅ {label} {'enabled' if enabled else 'disabled'}."
+        f"✅ {label}: {'ON' if value else 'OFF'}"
     )
 
 
 async def antilink(update, context):
-    await setting_command(update, context, "antilink", "Anti-link")
+    await toggle_setting(update, context, "antilink", "Anti-link")
 
 
 async def antispam(update, context):
-    await setting_command(update, context, "antispam", "Anti-spam")
+    await toggle_setting(update, context, "antispam", "Anti-spam")
+
+
+async def antiraid(update, context):
+    await toggle_setting(update, context, "antiraid", "Anti-raid")
+
+
+async def verify_toggle(update, context):
+    await toggle_setting(update, context, "verify", "Verification")
 
 
 async def welcome_toggle(update, context):
-    await setting_command(update, context, "welcome", "Welcome messages")
-
-
-async def settings(update, context):
-    if not await is_group_admin(update, context):
-        return
-
-    s = get_setting(update.effective_chat.id)
-
-    await update.effective_message.reply_text(
-        "⚙ SPONGY GROUP SETTINGS\n\n"
-        f"Anti-link: {'ON' if s['antilink'] else 'OFF'}\n"
-        f"Anti-spam: {'ON' if s['antispam'] else 'OFF'}\n"
-        f"Welcome: {'ON' if s['welcome'] else 'OFF'}\n\n"
-        "Admins' links are allowed. Ordinary members' links "
-        "are removed when anti-link is ON."
-    )
+    await toggle_setting(update, context, "welcome", "Welcome messages")
 
 
 async def setwelcome(update, context):
-    if not await is_group_admin(update, context):
+    if not await require_admin(update, context):
         return
-
     value = " ".join(context.args).strip()
-
     if not value:
-        await reply_error(
-            update,
-            "Usage: /setwelcome Welcome {name} to {group}!"
+        return await update.effective_message.reply_text(
+            "Usage: /setwelcome Welcome {name} to {group}"
         )
-        return
-
-    update_setting(
-        update.effective_chat.id, "welcome_text", value[:500]
-    )
-
-    await update.effective_message.reply_text(
-        "✅ Welcome message saved.\n"
-        "Use {name} and {group} as placeholders."
-    )
+    set_setting(update.effective_chat.id, "welcome_text", value[:500])
+    await update.effective_message.reply_text("Welcome message saved.")
 
 
 async def rules(update, context):
     s = get_setting(update.effective_chat.id)
-
-    await update.effective_message.reply_text(
-        "📜 GROUP RULES\n\n" + s["rules"]
-    )
+    await update.effective_message.reply_text("📜 GROUP RULES\n\n" + s["rules"])
 
 
 async def setrules(update, context):
-    if not await is_group_admin(update, context):
+    if not await require_admin(update, context):
         return
-
     value = " ".join(context.args).strip()
-
     if not value:
-        await reply_error(update, "Usage: /setrules Your group rules")
+        return await update.effective_message.reply_text(
+            "Usage: /setrules Your rules"
+        )
+    set_setting(update.effective_chat.id, "rules", value[:3000])
+    await update.effective_message.reply_text("Rules updated.")
+
+
+async def settings(update, context):
+    if not await require_admin(update, context):
         return
-
-    update_setting(update.effective_chat.id, "rules", value[:3000])
-
+    s = get_setting(update.effective_chat.id)
     await update.effective_message.reply_text(
-        "✅ Group rules updated."
+        "⚙ GROUP SETTINGS\n\n"
+        f"Anti-link: {bool(s['antilink'])}\n"
+        f"Anti-spam: {bool(s['antispam'])}\n"
+        f"Anti-raid: {bool(s['antiraid'])}\n"
+        f"Verification: {bool(s['verify'])}\n"
+        f"Welcome: {bool(s['welcome'])}"
     )
 
 
 # ==========================================================
-# WELCOME NEW MEMBERS
+# WELCOME AND VERIFICATION
 # ==========================================================
 
-async def welcome_new_members(update, context):
+async def new_members(update, context):
     chat = update.effective_chat
     message = update.effective_message
-
-    if not chat or not message:
-        return
-
     s = get_setting(chat.id)
 
-    if not s["welcome"]:
-        return
-
     for user in message.new_chat_members or []:
-        if user.is_bot and user.id == context.bot.id:
+        if user.is_bot:
             continue
 
         save_member(chat.id, user)
 
-        template = (
-            s["welcome_text"]
-            or "👋 Welcome {name} to {group}!\n\n"
-               "Please read /rules and enjoy your stay."
-        )
+        with db() as con:
+            banned = con.execute(
+                "SELECT 1 FROM globalbans WHERE user_id=?",
+                (user.id,)
+            ).fetchone()
 
-        text = (
-            template.replace("{name}", user.first_name or "there")
-            .replace("{group}", chat.title or "the group")
-        )
-
-        await message.reply_text(text)
-
-
-# ==========================================================
-# AUTOMATIC LINK AND SPAM PROTECTION
-# ==========================================================
-
-async def moderate_group_message(update, context):
-    message = update.effective_message
-    chat = update.effective_chat
-    user = update.effective_user
-
-    if (
-        not message or not chat or chat.type not in GROUP_TYPES
-        or not user or user.is_bot
-    ):
-        return
-
-    save_member(chat.id, user)
-
-    # Always allow group admins to share links.
-    if await is_group_admin(update, context, silent=True):
-        return
-
-    s = get_setting(chat.id)
-
-    body = message.text or message.caption or ""
-
-    has_link = (
-        bool(LINK_RE.search(body))
-        or any(
-            entity.type in ("url", "text_link")
-            for entity in (message.entities or [])
-        )
-        or any(
-            entity.type in ("url", "text_link")
-            for entity in (message.caption_entities or [])
-        )
-    )
-
-    # ANTI-LINK
-    if s["antilink"] and has_link:
-        if not await bot_can_delete(chat.id, context):
-            logger.warning("Bot lacks delete permission in %s", chat.id)
-            return
-
-        try:
-            await message.delete()
-
-            notice = await context.bot.send_message(
-                chat.id,
-                f"🚫 {html.escape(user.first_name)}: "
-                "Links are not allowed for ordinary members. "
-                "Group admins may share links.",
-                parse_mode=ParseMode.HTML
-            )
-
-            await asyncio.sleep(5)
-            await notice.delete()
-
-        except Exception:
-            logger.exception("Anti-link deletion failed")
-
-        return
-
-    # ANTI-SPAM
-    if s["antispam"] and body:
-        count, distinct = log_message(
-            chat.id, user.id, body, time.time()
-        )
-
-        spam_detected = (
-            count >= FLOOD_LIMIT
-            or (count >= REPEAT_LIMIT and distinct == 1)
-        )
-
-        if spam_detected and await bot_can_delete(chat.id, context):
+        if banned:
             try:
-                await message.delete()
-
-                await context.bot.restrict_chat_member(
-                    chat.id,
-                    user.id,
-                    permissions=ChatPermissions(
-                        can_send_messages=False
-                    ),
-                    until_date=(
-                        datetime.now(timezone.utc)
-                        + timedelta(minutes=2)
-                    )
-                )
-
-                notice = await context.bot.send_message(
-                    chat.id,
-                    f"🚨 {html.escape(user.first_name)} "
-                    "was temporarily muted for flooding or spam.",
-                    parse_mode=ParseMode.HTML
-                )
-
-                await asyncio.sleep(6)
-                await notice.delete()
-
+                await context.bot.ban_chat_member(chat.id, user.id)
             except Exception:
-                logger.exception("Anti-spam action failed")
+                pass
+            continue
 
-
-# ==========================================================
-# GROUP MODERATION COMMANDS
-# ==========================================================
-
-async def kick(update, context):
-    if not await is_group_admin(update, context):
-        return
-
-    target = await get_target(update, context)
-    if not target:
-        return
-
-    try:
-        await context.bot.ban_chat_member(
-            update.effective_chat.id, target.id
-        )
-        await context.bot.unban_chat_member(
-            update.effective_chat.id, target.id
-        )
-
-        await update.effective_message.reply_text(
-            f"👢 {html.escape(target.first_name)} was kicked.",
-            parse_mode=ParseMode.HTML
-        )
-
-    except Exception:
-        logger.exception("Kick error")
-        await reply_error(update, "Couldn't kick that member.")
-
-
-async def ban(update, context):
-    if not await is_group_admin(update, context):
-        return
-
-    target = await get_target(update, context)
-    if not target:
-        return
-
-    try:
-        await context.bot.ban_chat_member(
-            update.effective_chat.id, target.id
-        )
-
-        await update.effective_message.reply_text(
-            f"🔨 {html.escape(target.first_name)} has been banned.",
-            parse_mode=ParseMode.HTML
-        )
-
-    except Exception:
-        logger.exception("Ban error")
-        await reply_error(update, "Couldn't ban that member.")
-
-
-async def unban(update, context):
-    if not await is_group_admin(update, context):
-        return
-
-    if not context.args or not context.args[0].isdigit():
-        await reply_error(update, "Usage: /unban USER_ID")
-        return
-
-    try:
-        await context.bot.unban_chat_member(
-            update.effective_chat.id, int(context.args[0])
-        )
-        await update.effective_message.reply_text("✅ Member unbanned.")
-
-    except Exception:
-        logger.exception("Unban error")
-        await reply_error(update, "Couldn't unban that user.")
-
-
-async def mute(update, context):
-    if not await is_group_admin(update, context):
-        return
-
-    target = await get_target(update, context)
-    if not target:
-        return
-
-    raw = None
-
-    if update.effective_message.reply_to_message:
-        if context.args and context.args[0].isdigit():
-            raw = context.args[0]
-    elif len(context.args) > 1 and context.args[1].isdigit():
-        raw = context.args[1]
-
-    minutes = max(1, min(int(raw), 10080)) if raw else 60
-
-    try:
-        await context.bot.restrict_chat_member(
-            update.effective_chat.id,
-            target.id,
-            permissions=ChatPermissions(
-                can_send_messages=False
-            ),
-            until_date=(
-                datetime.now(timezone.utc)
-                + timedelta(minutes=minutes)
+        if s["verify"]:
+            try:
+                await context.bot.restrict_chat_member(
+                    chat.id, user.id,
+                    permissions=ChatPermissions(can_send_messages=False)
+                )
+                keyboard = InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        "✅ VERIFY ME",
+                        callback_data=f"verify:{chat.id}:{user.id}"
+                    )
+                ]])
+                await message.reply_text(
+                    f"Welcome {user.first_name}! Press the button to verify.",
+                    reply_markup=keyboard
+                )
+            except Exception:
+                logger.exception("Verification restriction failed")
+        elif s["welcome"]:
+            template = s["welcome_text"] or (
+                "👋 Welcome {name} to {group}!\nRead /rules."
             )
-        )
-
-        await update.effective_message.reply_text(
-            f"🔇 {html.escape(target.first_name)} "
-            f"muted for {minutes} minutes.",
-            parse_mode=ParseMode.HTML
-        )
-
-    except Exception:
-        logger.exception("Mute error")
-        await reply_error(update, "Couldn't mute that member.")
+            text = template.replace(
+                "{name}", user.first_name or "there"
+            ).replace("{group}", chat.title or "the group")
+            await message.reply_text(text)
 
 
-async def unmute(update, context):
-    if not await is_group_admin(update, context):
-        return
-
-    target = await get_target(update, context)
-    if not target:
-        return
+async def verify_callback(update, context):
+    query = update.callback_query
+    await query.answer()
 
     try:
+        _, chat_id, user_id = query.data.split(":")
+        chat_id, user_id = int(chat_id), int(user_id)
+
+        if query.from_user.id != user_id:
+            return await query.answer(
+                "This verification button is not for you.",
+                show_alert=True
+            )
+
         permissions = ChatPermissions(
             can_send_messages=True,
             can_send_audios=True,
@@ -1027,121 +740,233 @@ async def unmute(update, context):
         )
 
         await context.bot.restrict_chat_member(
-            update.effective_chat.id,
-            target.id,
-            permissions=permissions
+            chat_id, user_id, permissions=permissions
         )
-
-        await update.effective_message.reply_text(
-            f"🔊 {html.escape(target.first_name)} has been unmuted.",
-            parse_mode=ParseMode.HTML
-        )
-
+        await query.edit_message_text("✅ Verification complete. Welcome!")
     except Exception:
-        logger.exception("Unmute error")
-        await reply_error(update, "Couldn't unmute that member.")
+        logger.exception("Verification failed")
+        await query.answer("Verification failed. Contact an admin.", show_alert=True)
+
+
+# ==========================================================
+# MODERATION AND MESSAGE PROTECTION
+# ==========================================================
+
+async def moderate(update, context):
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+
+    if not message or not is_group(update) or not user or user.is_bot:
+        return
+
+    save_member(chat.id, user)
+
+    # Admins are exempt from automatic moderation.
+    if await is_admin(update, context):
+        return
+
+    s = get_setting(chat.id)
+    body = message.text or message.caption or ""
+
+    has_link = bool(LINK_RE.search(body)) or any(
+        e.type in ("url", "text_link")
+        for e in (message.entities or []) + (message.caption_entities or [])
+    )
+
+    if s["antilink"] and has_link:
+        try:
+            await message.delete()
+            await context.bot.send_message(
+                chat.id,
+                f"🚫 {user.first_name}, links are not allowed for members."
+            )
+        except Exception:
+            logger.exception("Link deletion failed")
+        return
+
+    if s["antispam"] and body:
+        now = time.time()
+        with db() as con:
+            con.execute(
+                "DELETE FROM message_log WHERE stamp<?",
+                (now - 20,)
+            )
+            con.execute(
+                "INSERT INTO message_log VALUES(?,?,?,?)",
+                (chat.id, user.id, now, body[:500])
+            )
+            count = con.execute("""
+                SELECT COUNT(*) FROM message_log
+                WHERE chat_id=? AND user_id=? AND stamp>?
+            """, (chat.id, user.id, now - FLOOD_WINDOW)).fetchone()[0]
+
+        if count >= FLOOD_LIMIT:
+            try:
+                await message.delete()
+                await context.bot.restrict_chat_member(
+                    chat.id, user.id,
+                    permissions=ChatPermissions(can_send_messages=False),
+                    until_date=datetime.now(timezone.utc) + timedelta(minutes=2)
+                )
+                await context.bot.send_message(
+                    chat.id,
+                    f"🚨 {user.first_name} muted for flooding."
+                )
+            except Exception:
+                logger.exception("Anti-spam action failed")
+
+
+async def kick(update, context):
+    if not await require_admin(update, context):
+        return
+    target = await target_user(update, context)
+    if not target:
+        return
+    try:
+        await context.bot.ban_chat_member(update.effective_chat.id, target.id)
+        await context.bot.unban_chat_member(update.effective_chat.id, target.id)
+        await update.effective_message.reply_text("👢 Member kicked.")
+    except Exception:
+        await update.effective_message.reply_text("Couldn't kick member.")
+
+
+async def ban(update, context):
+    if not await require_admin(update, context):
+        return
+    target = await target_user(update, context)
+    if not target:
+        return
+    try:
+        await context.bot.ban_chat_member(update.effective_chat.id, target.id)
+        await update.effective_message.reply_text("🔨 Member banned.")
+    except Exception:
+        await update.effective_message.reply_text("Couldn't ban member.")
+
+
+async def unban(update, context):
+    if not await require_admin(update, context):
+        return
+    if not context.args or not context.args[0].isdigit():
+        return await update.effective_message.reply_text("Usage: /unban USER_ID")
+    try:
+        await context.bot.unban_chat_member(
+            update.effective_chat.id, int(context.args[0])
+        )
+        await update.effective_message.reply_text("Member unbanned.")
+    except Exception:
+        await update.effective_message.reply_text("Couldn't unban member.")
+
+
+async def mute(update, context):
+    if not await require_admin(update, context):
+        return
+    target = await target_user(update, context)
+    if not target:
+        return
+
+    raw = context.args[-1] if context.args and context.args[-1].isdigit() else "60"
+    minutes = max(1, min(int(raw), 10080))
+
+    try:
+        await context.bot.restrict_chat_member(
+            update.effective_chat.id, target.id,
+            permissions=ChatPermissions(can_send_messages=False),
+            until_date=datetime.now(timezone.utc) + timedelta(minutes=minutes)
+        )
+        await update.effective_message.reply_text(
+            f"🔇 {target.first_name} muted for {minutes} minutes."
+        )
+    except Exception:
+        await update.effective_message.reply_text("Couldn't mute member.")
+
+
+async def unmute(update, context):
+    if not await require_admin(update, context):
+        return
+    target = await target_user(update, context)
+    if not target:
+        return
+    try:
+        await context.bot.restrict_chat_member(
+            update.effective_chat.id, target.id,
+            permissions=ChatPermissions(
+                can_send_messages=True,
+                can_send_audios=True,
+                can_send_documents=True,
+                can_send_photos=True,
+                can_send_videos=True,
+                can_send_video_notes=True,
+                can_send_voice_notes=True,
+                can_send_polls=True,
+                can_send_other_messages=True,
+                can_add_web_page_previews=True
+            )
+        )
+        await update.effective_message.reply_text("🔊 Member unmuted.")
+    except Exception:
+        await update.effective_message.reply_text("Couldn't unmute member.")
 
 
 async def warn(update, context):
-    if not await is_group_admin(update, context):
+    if not await require_admin(update, context):
         return
-
-    target = await get_target(update, context)
+    target = await target_user(update, context)
     if not target:
         return
-
     count = add_warning(update.effective_chat.id, target)
-
-    text = (
-        f"⚠️ {html.escape(target.first_name)} received a warning.\n"
-        f"Warnings: {count}/{WARN_LIMIT}"
-    )
-
+    text = f"⚠️ {target.first_name}: warning {count}/{WARN_LIMIT}"
     if count >= WARN_LIMIT:
         try:
             await context.bot.restrict_chat_member(
-                update.effective_chat.id,
-                target.id,
-                permissions=ChatPermissions(
-                    can_send_messages=False
-                ),
-                until_date=(
-                    datetime.now(timezone.utc)
-                    + timedelta(minutes=AUTO_MUTE_MINUTES)
-                )
+                update.effective_chat.id, target.id,
+                permissions=ChatPermissions(can_send_messages=False),
+                until_date=datetime.now(timezone.utc) + timedelta(minutes=60)
             )
-
-            reset_warnings(update.effective_chat.id, target.id)
-
-            text += (
-                f"\n\n🔇 Automatic {AUTO_MUTE_MINUTES}-minute mute applied."
-            )
-
+            reset_warns(update.effective_chat.id, target.id)
+            text += "\n🔇 Automatically muted for 60 minutes."
         except Exception:
-            logger.exception("Automatic mute failed")
-            text += "\n\n⚠️ Automatic mute failed. Check bot permissions."
-
-    await update.effective_message.reply_text(
-        text, parse_mode=ParseMode.HTML
-    )
+            text += "\nAutomatic mute failed; check bot permissions."
+    await update.effective_message.reply_text(text)
 
 
 async def resetwarns(update, context):
-    if not await is_group_admin(update, context):
+    if not await require_admin(update, context):
         return
-
-    target = await get_target(update, context)
-    if not target:
-        return
-
-    reset_warnings(update.effective_chat.id, target.id)
-
-    await update.effective_message.reply_text(
-        f"✅ Warnings reset for {html.escape(target.first_name)}.",
-        parse_mode=ParseMode.HTML
-    )
+    target = await target_user(update, context)
+    if target:
+        reset_warns(update.effective_chat.id, target.id)
+        await update.effective_message.reply_text("Warnings reset.")
 
 
 async def promote(update, context):
-    if not await is_group_admin(update, context):
+    if not await require_admin(update, context):
         return
-
-    target = await get_target(update, context)
+    target = await target_user(update, context)
     if not target:
         return
-
     try:
         await context.bot.promote_chat_member(
-            update.effective_chat.id,
-            target.id,
+            update.effective_chat.id, target.id,
             can_delete_messages=True,
             can_restrict_members=True,
             can_invite_users=True,
             can_pin_messages=True
         )
-
-        await update.effective_message.reply_text(
-            f"⬆️ {html.escape(target.first_name)} has been promoted.",
-            parse_mode=ParseMode.HTML
-        )
-
+        await update.effective_message.reply_text("⬆️ Member promoted.")
     except Exception:
-        logger.exception("Promote error")
-        await reply_error(update, "Couldn't promote that member.")
+        await update.effective_message.reply_text("Promotion failed.")
 
 
 async def demote(update, context):
-    if not await is_group_admin(update, context):
+    if not await require_admin(update, context):
         return
-
-    target = await get_target(update, context)
+    target = await target_user(update, context)
     if not target:
         return
-
     try:
         await context.bot.promote_chat_member(
-            update.effective_chat.id,
-            target.id,
+            update.effective_chat.id, target.id,
             can_change_info=False,
             can_post_messages=False,
             can_edit_messages=False,
@@ -1152,285 +977,742 @@ async def demote(update, context):
             can_promote_members=False,
             can_manage_video_chats=False
         )
-
-        await update.effective_message.reply_text(
-            f"⬇️ {html.escape(target.first_name)} has been demoted.",
-            parse_mode=ParseMode.HTML
-        )
-
+        await update.effective_message.reply_text("⬇️ Member demoted.")
     except Exception:
-        logger.exception("Demote error")
-        await reply_error(update, "Couldn't demote that member.")
+        await update.effective_message.reply_text("Demotion failed.")
 
 
 async def admins(update, context):
     try:
-        group_admins = await context.bot.get_chat_administrators(
+        admins_list = await context.bot.get_chat_administrators(
             update.effective_chat.id
         )
-
         names = [
-            "👑 " + html.escape(member.user.first_name)
-            for member in group_admins
+            "👑 " + html.escape(x.user.first_name)
+            for x in admins_list
         ]
-
         await update.effective_message.reply_text(
-            "🛡 GROUP ADMINS 🛡\n\n" + "\n".join(names),
+            "🛡 GROUP ADMINS\n\n" + "\n".join(names),
             parse_mode=ParseMode.HTML
         )
-
     except Exception:
-        logger.exception("Admins error")
-        await reply_error(update, "Couldn't retrieve the admin list.")
-
-
-async def tagall(update, context):
-    if not await is_group_admin(update, context):
-        return
-
-    members = get_members(update.effective_chat.id)
-
-    if not members:
-        await reply_error(update, "No recorded members yet.")
-        return
-
-    mentions = [
-        f'<a href="tg://user?id={uid}">'
-        f'{html.escape(first or username or "Member")}</a>'
-        for uid, username, first in members
-    ]
-
-    for index in range(0, len(mentions), 40):
-        await update.effective_message.reply_text(
-            "📢 GROUP ANNOUNCEMENT\n\n"
-            + " ".join(mentions[index:index + 40]),
-            parse_mode=ParseMode.HTML
-        )
+        await update.effective_message.reply_text("Couldn't get admins.")
 
 
 async def delete_reply(update, context):
-    if not await is_group_admin(update, context):
+    if not await require_admin(update, context):
         return
-
-    message = update.effective_message
-
-    if not message.reply_to_message:
-        await reply_error(update, "Reply to a message and use /del.")
-        return
-
+    msg = update.effective_message
+    if not msg.reply_to_message:
+        return await msg.reply_text("Reply to a message and use /del.")
     try:
-        await message.reply_to_message.delete()
-        await message.delete()
-
+        await msg.reply_to_message.delete()
+        await msg.delete()
     except Exception:
-        logger.exception("Delete error")
-        await reply_error(update, "Couldn't delete that message.")
+        await msg.reply_text("Couldn't delete message.")
 
 
 async def purge(update, context):
-    if not await is_group_admin(update, context):
+    if not await require_admin(update, context):
         return
-
-    message = update.effective_message
-
-    if not message.reply_to_message:
-        await reply_error(
-            update, "Reply to the oldest message and use /purge [count]."
-        )
-        return
-
+    msg = update.effective_message
+    if not msg.reply_to_message:
+        return await msg.reply_text("Reply to the oldest message and use /purge [count].")
     count = 20
-
     if context.args and context.args[0].isdigit():
         count = max(1, min(int(context.args[0]), 100))
-
-    start_id = message.reply_to_message.message_id
-
     deleted = 0
-
-    for message_id in range(start_id, start_id + count + 1):
+    start_id = msg.reply_to_message.message_id
+    for mid in range(start_id, start_id + count):
         try:
-            await context.bot.delete_message(
-                update.effective_chat.id, message_id
-            )
+            await context.bot.delete_message(update.effective_chat.id, mid)
             deleted += 1
         except Exception:
             pass
-
     try:
-        await message.delete()
+        await msg.delete()
     except Exception:
         pass
-
-    notice = await context.bot.send_message(
+    await context.bot.send_message(
         update.effective_chat.id,
-        f"🧹 Purge completed. Deleted {deleted} messages."
+        f"🧹 Deleted {deleted} messages."
     )
 
-    await asyncio.sleep(5)
 
-    try:
-        await notice.delete()
-    except Exception:
-        pass
+async def tagall(update, context):
+    if not await require_admin(update, context):
+        return
+    with db() as con:
+        members = con.execute(
+            "SELECT user_id,name,username FROM members WHERE chat_id=?",
+            (update.effective_chat.id,)
+        ).fetchall()
+    if not members:
+        return await update.effective_message.reply_text("No recorded members.")
+    mentions = [
+        f'<a href="tg://user?id={uid}">{html.escape(name or username or "Member")}</a>'
+        for uid, name, username in members
+    ]
+    for i in range(0, len(mentions), 35):
+        await update.effective_message.reply_text(
+            "📢 GROUP ANNOUNCEMENT\n\n" + " ".join(mentions[i:i+35]),
+            parse_mode=ParseMode.HTML
+        )
 
 
 # ==========================================================
-# UTILITIES
+# STATISTICS AND RANKINGS
+# ==========================================================
+
+async def stats(update, context):
+    if not is_group(update):
+        return
+    with db() as con:
+        total = con.execute(
+            "SELECT COUNT(*) FROM members WHERE chat_id=?",
+            (update.effective_chat.id,)
+        ).fetchone()[0]
+        messages = con.execute(
+            "SELECT SUM(messages) FROM members WHERE chat_id=?",
+            (update.effective_chat.id,)
+        ).fetchone()[0] or 0
+    await update.effective_message.reply_text(
+        f"📊 GROUP STATISTICS\n\n"
+        f"Recorded members: {total}\n"
+        f"Tracked messages: {messages}"
+    )
+
+
+async def rank(update, context):
+    user = update.effective_user
+    with db() as con:
+        row = con.execute("""
+        SELECT messages FROM members
+        WHERE chat_id=? AND user_id=?
+        """, (update.effective_chat.id, user.id)).fetchone()
+        position = con.execute("""
+        SELECT COUNT(*)+1 FROM members
+        WHERE chat_id=? AND messages>?
+        """, (update.effective_chat.id, row[0] if row else 0)).fetchone()[0]
+    await update.effective_message.reply_text(
+        f"🏅 YOUR RANK\nMessages: {row[0] if row else 0}\nPosition: #{position}"
+    )
+
+
+async def leaderboard(update, context):
+    with db() as con:
+        rows = con.execute("""
+        SELECT name,messages FROM members
+        WHERE chat_id=? ORDER BY messages DESC LIMIT 10
+        """, (update.effective_chat.id,)).fetchall()
+    if not rows:
+        return await update.effective_message.reply_text("No activity recorded yet.")
+    text = "🏆 SPONGY LEADERBOARD\n\n"
+    for i, (name, count) in enumerate(rows, 1):
+        text += f"{i}. {name or 'Member'} — {count}\n"
+    await update.effective_message.reply_text(text)
+
+
+async def track_message(update, context):
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or user.is_bot or not is_group(update):
+        return
+    save_member(chat.id, user)
+    with db() as con:
+        con.execute("""
+        UPDATE members SET messages=messages+1
+        WHERE chat_id=? AND user_id=?
+        """, (chat.id, user.id))
+
+
+# ==========================================================
+# GAMES AND SOCIAL
+# ==========================================================
+
+async def guess(update, context):
+    if not context.args:
+        context.user_data["guess_number"] = random.randint(1, 20)
+        return await update.effective_message.reply_text(
+            "🎯 I'm thinking of a number between 1 and 20. Use /guess NUMBER"
+        )
+    try:
+        number = int(context.args[0])
+        answer = context.user_data.get("guess_number")
+        if answer is None:
+            return await update.effective_message.reply_text(
+                "Start a new game with /guess."
+            )
+        if number == answer:
+            context.user_data.pop("guess_number", None)
+            await update.effective_message.reply_text("🎉 Correct! You won!")
+        elif number < answer:
+            await update.effective_message.reply_text("Too low! Try again.")
+        else:
+            await update.effective_message.reply_text("Too high! Try again.")
+    except ValueError:
+        await update.effective_message.reply_text("Enter a number.")
+
+
+async def rps(update, context):
+    choices = ["rock", "paper", "scissors"]
+    if not context.args or context.args[0].lower() not in choices:
+        return await update.effective_message.reply_text(
+            "Usage: /rps rock, /rps paper, or /rps scissors"
+        )
+    user_choice = context.args[0].lower()
+    bot_choice = random.choice(choices)
+    if user_choice == bot_choice:
+        result = "It's a draw!"
+    elif (user_choice, bot_choice) in [
+        ("rock", "scissors"), ("paper", "rock"), ("scissors", "paper")
+    ]:
+        result = "You win! 🎉"
+    else:
+        result = "SPONGY wins! 😈"
+    await update.effective_message.reply_text(
+        f"You: {user_choice}\nSPONGY: {bot_choice}\n\n{result}"
+    )
+
+
+QUIZ = [
+    ("What is the capital of France?", "paris"),
+    ("How many days are in a week?", "7"),
+    ("Which planet is known as the Red Planet?", "mars"),
+    ("What is 5 x 6?", "30")
+]
+
+
+async def quiz(update, context):
+    question, answer = random.choice(QUIZ)
+    context.user_data["quiz_answer"] = answer
+    await update.effective_message.reply_text(
+        f"🧠 QUIZ\n\n{question}\n\nReply with /answer YOUR_ANSWER"
+    )
+
+
+async def answer(update, context):
+    expected = context.user_data.get("quiz_answer")
+    if not expected:
+        return await update.effective_message.reply_text("Start with /quiz.")
+    guess_text = " ".join(context.args).strip().lower()
+    if guess_text == expected:
+        context.user_data.pop("quiz_answer", None)
+        await update.effective_message.reply_text("✅ Correct answer!")
+    else:
+        await update.effective_message.reply_text("❌ Not quite. Try again.")
+
+
+async def roast(update, context):
+    lines = [
+        "Your Wi-Fi has more connection than your brain. 😂",
+        "You're proof that loading screens can become people.",
+        "Even autocorrect gave up on you.",
+        "Your confidence is running on 2% battery."
+    ]
+    await update.effective_message.reply_text(random.choice(lines))
+
+
+async def compliment(update, context):
+    lines = [
+        "You're a rare combination of confidence and good energy. ✨",
+        "Your presence makes things better.",
+        "You've got main-character energy. 👑",
+        "Keep shining. You're doing better than you think."
+    ]
+    await update.effective_message.reply_text(random.choice(lines))
+
+
+async def fun_action(update, context, verb):
+    msg = update.effective_message
+    target = (
+        msg.reply_to_message.from_user.first_name
+        if msg.reply_to_message and msg.reply_to_message.from_user
+        else " ".join(context.args)
+    )
+    if not target:
+        return await msg.reply_text("Reply to someone or give a name.")
+    await msg.reply_text(f"{verb} {html.escape(target)}! 😂", parse_mode=ParseMode.HTML)
+
+
+async def slap(u, c): await fun_action(u, c, "👋 Slaps")
+async def hug(u, c): await fun_action(u, c, "🤗 Hugs")
+async def kiss(u, c): await fun_action(u, c, "😘 Sends a fictional kiss to")
+async def pat(u, c): await fun_action(u, c, "🫳 Pats")
+async def kill(u, c): await fun_action(u, c, "🎮 Fictionally defeats")
+
+
+async def ship(update, context):
+    with db() as con:
+        members = con.execute(
+            "SELECT name FROM members WHERE chat_id=?",
+            (update.effective_chat.id,)
+        ).fetchall()
+    if len(members) < 2:
+        return await update.effective_message.reply_text("I need two recorded members.")
+    a, b = random.sample(members, 2)
+    await update.effective_message.reply_text(
+        f"💘 {a[0]} ❤️ {b[0]}\nCompatibility: {random.randint(1,100)}%"
+    )
+
+
+# ==========================================================
+# ENTERTAINMENT AND IMAGES
+# ==========================================================
+
+async def image_command(update, url, path, caption):
+    try:
+        value = await fetch_json(url)
+        for part in path.split("."):
+            value = value[int(part)] if part.isdigit() else value[part]
+        await update.effective_message.reply_photo(value, caption=caption)
+    except Exception:
+        logger.exception("Image retrieval failed")
+        await update.effective_message.reply_text("Couldn't fetch that image.")
+
+
+async def dog(u,c):
+    await image_command(u,"https://dog.ceo/api/breeds/image/random","message","🐶 Dog delivery")
+
+
+async def cat(u,c):
+    await image_command(u,"https://api.thecatapi.com/v1/images/search","0.url","🐱 Cat delivery")
+
+
+async def fox(u,c):
+    await image_command(u,"https://randomfox.ca/floof/","image","🦊 Fox delivery")
+
+
+async def bird(u,c):
+    await image_command(u,"https://some-random-api.com/animal/bird","image","🐦 Bird delivery")
+
+
+async def anime(u,c):
+    await image_command(u,"https://nekos.best/api/v2/neko","results.0.url","🌸 Anime picture")
+
+
+async def waifu(u,c):
+    await image_command(u,"https://api.waifu.pics/sfw/waifu","url","✨ Waifu delivery")
+
+
+async def meme(update, context):
+    try:
+        data = await fetch_json("https://meme-api.com/gimme")
+        if data.get("nsfw") or data.get("spoiler"):
+            return await update.effective_message.reply_text("Try again for a safe meme.")
+        await update.effective_message.reply_photo(data["url"], caption="😂 SPONGY MEME")
+    except Exception:
+        await update.effective_message.reply_text("Meme service unavailable.")
+
+
+async def gif(update, context):
+    try:
+        data = await fetch_json("https://api.waifu.pics/sfw/wave")
+        await update.effective_message.reply_animation(data["url"])
+    except Exception:
+        await update.effective_message.reply_text("GIF service unavailable.")
+
+
+async def joke(update, context):
+    try:
+        data = await fetch_json("https://v2.jokeapi.dev/joke/Any?safe-mode")
+        text = data["joke"] if data["type"] == "single" else (
+            data["setup"] + "\n\n" + data["delivery"]
+        )
+        await update.effective_message.reply_text("😂 " + text)
+    except Exception:
+        await update.effective_message.reply_text("Joke service unavailable.")
+
+
+async def fact(update, context):
+    try:
+        data = await fetch_json(
+            "https://uselessfacts.jsph.pl/api/v2/facts/random?language=en"
+        )
+        await update.effective_message.reply_text("🧠 " + data["text"])
+    except Exception:
+        await update.effective_message.reply_text("Fact service unavailable.")
+
+
+async def quote(update, context):
+    try:
+        data = await fetch_json("https://zenquotes.io/api/random")
+        await update.effective_message.reply_text(
+            "💭 " + data[0]["q"] + "\n— " + data[0]["a"]
+        )
+    except Exception:
+        await update.effective_message.reply_text("Quote service unavailable.")
+
+
+TRUTHS = [
+    "What is your biggest fear?",
+    "Who was your first crush?",
+    "What's your most embarrassing moment?",
+    "What is one secret you've never shared?",
+    "Who makes you laugh the most?"
+]
+
+DARES = [
+    "Send three random emojis.",
+    "Tell a funny joke.",
+    "Say something nice about someone here.",
+    "Talk like a robot for one minute."
+]
+
+
+async def truth(update, context):
+    await update.effective_message.reply_text("🔥 TRUTH\n\n" + random.choice(TRUTHS))
+
+
+async def dare(update, context):
+    await update.effective_message.reply_text("😈 DARE\n\n" + random.choice(DARES))
+
+
+async def eightball(update, context):
+    if not context.args:
+        return await update.effective_message.reply_text(
+            "Ask a question: /8ball Will I win?"
+        )
+    await update.effective_message.reply_text(
+        "🎱 " + random.choice([
+            "Absolutely yes!", "Definitely not.", "Maybe.",
+            "Ask again later.", "Without a doubt!", "It looks promising!"
+        ])
+    )
+
+
+# ==========================================================
+# COMMUNITY: SUGGESTIONS, POLLS, FAQ AND AI
+# ==========================================================
+
+async def suggest(update, context):
+    value = " ".join(context.args).strip()
+    if not value:
+        return await update.effective_message.reply_text(
+            "Usage: /suggest Your idea"
+        )
+    with db() as con:
+        con.execute("""
+        INSERT INTO suggestions(chat_id,user_id,suggestion,stamp)
+        VALUES(?,?,?,?)
+        """, (
+            update.effective_chat.id, update.effective_user.id,
+            value[:1000], datetime.now().isoformat()
+        ))
+    await update.effective_message.reply_text(
+        "💡 Suggestion saved. Thank you!"
+    )
+
+
+async def poll(update, context):
+    if not context.args:
+        return await update.effective_message.reply_text(
+            "Usage: /poll Question | Option 1 | Option 2"
+        )
+    parts = " ".join(context.args).split("|")
+    if len(parts) < 3:
+        return await update.effective_message.reply_text(
+            "Give a question and at least two options separated by |."
+        )
+    await context.bot.send_poll(
+        update.effective_chat.id,
+        question=parts[0].strip()[:300],
+        options=[x.strip()[:100] for x in parts[1:11]],
+        is_anonymous=False
+    )
+
+
+async def setfaq(update, context):
+    if not await require_admin(update, context):
+        return
+    parts = " ".join(context.args).split("|", 1)
+    if len(parts) != 2:
+        return await update.effective_message.reply_text(
+            "Usage: /setfaq question | answer"
+        )
+    with db() as con:
+        con.execute(
+            "INSERT INTO faqs(chat_id,question,answer) VALUES(?,?,?)",
+            (update.effective_chat.id, parts[0].strip(), parts[1].strip())
+        )
+    await update.effective_message.reply_text("FAQ saved.")
+
+
+async def faq(update, context):
+    with db() as con:
+        rows = con.execute(
+            "SELECT question FROM faqs WHERE chat_id=?",
+            (update.effective_chat.id,)
+        ).fetchall()
+    if not rows:
+        return await update.effective_message.reply_text("No FAQs saved yet.")
+    await update.effective_message.reply_text(
+        "❓ FREQUENT QUESTIONS\n\n" + "\n".join("• " + x[0] for x in rows)
+    )
+
+
+async def ask(update, context):
+    question = " ".join(context.args).strip()
+    if not question:
+        return await update.effective_message.reply_text(
+            "Usage: /ask your question"
+        )
+
+    if OPENAI_API_KEY:
+        try:
+            def call_ai():
+                response = requests.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {OPENAI_API_KEY}",
+                        "Content-Type": "application/json"
+                    },
+                    json={
+                        "model": "gpt-4o-mini",
+                        "messages": [
+                            {"role": "system", "content": "You are SPONGY, a friendly Telegram group assistant."},
+                            {"role": "user", "content": question}
+                        ],
+                        "max_tokens": 250
+                    },
+                    timeout=25
+                )
+                response.raise_for_status()
+                return response.json()["choices"][0]["message"]["content"]
+
+            answer_text = await asyncio.to_thread(call_ai)
+            return await update.effective_message.reply_text(answer_text[:4000])
+        except Exception:
+            logger.exception("AI request failed")
+
+    with db() as con:
+        rows = con.execute(
+            "SELECT question,answer FROM faqs WHERE chat_id=?",
+            (update.effective_chat.id,)
+        ).fetchall()
+
+    for q, a in rows:
+        if q.lower() in question.lower() or question.lower() in q.lower():
+            return await update.effective_message.reply_text(a)
+
+    await update.effective_message.reply_text(
+        "I couldn't find an answer. An admin can add one with /setfaq."
+    )
+
+
+# ==========================================================
+# BIRTHDAYS AND SCHEDULED ANNOUNCEMENTS
+# ==========================================================
+
+async def birthday(update, context):
+    if len(context.args) < 1:
+        return await update.effective_message.reply_text(
+            "Usage: /birthday DD/MM"
+        )
+    try:
+        day, month = map(int, context.args[0].split("/"))
+        datetime(2024, month, day)
+        with db() as con:
+            con.execute("""
+            INSERT OR REPLACE INTO birthdays VALUES(?,?,?,?,?)
+            """, (
+                update.effective_user.id,
+                update.effective_chat.id,
+                day, month, update.effective_user.first_name
+            ))
+        await update.effective_message.reply_text("🎂 Birthday saved!")
+    except Exception:
+        await update.effective_message.reply_text("Use DD/MM, for example /birthday 12/08.")
+
+
+async def birthdays(update, context):
+    with db() as con:
+        rows = con.execute("""
+        SELECT name,day,month FROM birthdays WHERE chat_id=?
+        ORDER BY month,day
+        """, (update.effective_chat.id,)).fetchall()
+    if not rows:
+        return await update.effective_message.reply_text("No birthdays saved.")
+    text = "🎂 GROUP BIRTHDAYS\n\n"
+    for name, day, month in rows:
+        text += f"{name}: {day:02d}/{month:02d}\n"
+    await update.effective_message.reply_text(text)
+
+
+async def schedule(update, context):
+    if not await require_admin(update, context):
+        return
+    parts = " ".join(context.args).split("|", 1)
+    if len(parts) != 2:
+        return await update.effective_message.reply_text(
+            "Usage: /schedule YYYY-MM-DD HH:MM | Announcement"
+        )
+    try:
+        run_at = datetime.strptime(
+            parts[0].strip(), "%Y-%m-%d %H:%M"
+        ).replace(tzinfo=timezone.utc).timestamp()
+        if run_at <= time.time():
+            raise ValueError
+        with db() as con:
+            con.execute(
+                "INSERT INTO scheduled(chat_id,run_at,message) VALUES(?,?,?)",
+                (update.effective_chat.id, run_at, parts[1].strip())
+            )
+        await update.effective_message.reply_text(
+            "📅 Announcement scheduled. Time is UTC."
+        )
+    except Exception:
+        await update.effective_message.reply_text(
+            "Invalid date/time. Use YYYY-MM-DD HH:MM in UTC."
+        )
+
+
+async def scheduled_job(context):
+    with db() as con:
+        rows = con.execute("""
+        SELECT id,chat_id,message FROM scheduled
+        WHERE sent=0 AND run_at<=?
+        """, (time.time(),)).fetchall()
+
+        for job_id, chat_id, message in rows:
+            try:
+                await context.bot.send_message(chat_id, "📢 " + message)
+                con.execute(
+                    "UPDATE scheduled SET sent=1 WHERE id=?",
+                    (job_id,)
+                )
+            except Exception:
+                logger.exception("Scheduled announcement failed")
+
+
+async def birthday_job(context):
+    today = datetime.now(timezone.utc)
+    with db() as con:
+        rows = con.execute("""
+        SELECT chat_id,user_id,name FROM birthdays
+        WHERE day=? AND month=?
+        """, (today.day, today.month)).fetchall()
+
+    for chat_id, uid, name in rows:
+        try:
+            await context.bot.send_message(
+                chat_id,
+                f"🎂🎉 Happy birthday, {name}! Wishing you an amazing day!"
+            )
+        except Exception:
+            logger.exception("Birthday greeting failed")
+
+
+# ==========================================================
+# UTILITIES AND REPORTS
 # ==========================================================
 
 async def get_id(update, context):
-    user = update.effective_user
-    chat = update.effective_chat
-
-    text = f"👤 Your user ID: {user.id}\n💬 Chat ID: {chat.id}"
-
+    text = f"Your ID: {update.effective_user.id}\nChat ID: {update.effective_chat.id}"
     if update.effective_message.reply_to_message:
-        target = update.effective_message.reply_to_message.from_user
-        if target:
-            text += f"\n🎯 Replied user's ID: {target.id}"
-
+        u = update.effective_message.reply_to_message.from_user
+        if u:
+            text += f"\nReplied user ID: {u.id}"
     await update.effective_message.reply_text(text)
 
 
 async def info(update, context):
-    target = (
+    u = (
         update.effective_message.reply_to_message.from_user
-        if (
-            update.effective_message.reply_to_message
-            and update.effective_message.reply_to_message.from_user
-        )
+        if update.effective_message.reply_to_message
+        and update.effective_message.reply_to_message.from_user
         else update.effective_user
     )
-
-    username = f"@{target.username}" if target.username else "No username"
-
     await update.effective_message.reply_text(
-        "👤 USER INFORMATION\n\n"
-        f"Name: {target.first_name}\n"
-        f"Username: {username}\n"
-        f"User ID: {target.id}\n"
-        f"Bot account: {'Yes' if target.is_bot else 'No'}"
+        f"👤 USER INFORMATION\n\n"
+        f"Name: {u.first_name}\n"
+        f"Username: @{u.username if u.username else 'None'}\n"
+        f"ID: {u.id}\nBot: {u.is_bot}"
     )
 
 
 async def ping(update, context):
-    started = time.monotonic()
-
-    message = await update.effective_message.reply_text(
-        "🏓 Pinging SPONGY..."
-    )
-
-    latency = round((time.monotonic() - started) * 1000)
-
-    await message.edit_text(
-        f"🏓 SPONGY is online!\nResponse time: {latency} ms"
-    )
-
-
-# ==========================================================
-# UPDATED OWNER COMMAND
-# ==========================================================
-
-async def owner(update, context):
-    owner_text = (
-        "👑 SPONGY CREATOR 👑\n\n"
-        "Created by:\n\n"
-        "𝕷𝖔𝖗𝖉 𝕾𝖕𝖔𝖓𝖌𝖊𝕭𝖔𝖇\n\n"
-        "『 THE LORD BEHIND SPONGY 』\n"
-        "🔥 Creator • Founder • Master"
-    )
-
-    if OWNER_ID and OWNER_ID.isdigit():
-        owner_text += f"\n\nTelegram ID: {OWNER_ID}"
-
-    await update.effective_message.reply_text(owner_text)
+    start_time = time.monotonic()
+    msg = await update.effective_message.reply_text("🏓 Pinging...")
+    ms = round((time.monotonic() - start_time) * 1000)
+    await msg.edit_text(f"🏓 SPONGY online!\nResponse time: {ms} ms")
 
 
 async def report(update, context):
     if not context.args:
-        await reply_error(update, "Describe the issue after /report.")
-        return
-
-    if not OWNER_ID or not OWNER_ID.isdigit():
-        await reply_error(update, "Owner report inbox is not configured.")
-        return
-
-    user = update.effective_user
-
+        return await update.effective_message.reply_text(
+            "Usage: /report Describe the issue"
+        )
+    if not OWNER_ID:
+        return await update.effective_message.reply_text(
+            "Owner inbox is not configured."
+        )
     try:
         await context.bot.send_message(
-            int(OWNER_ID),
-            "📩 SPONGY REPORT\n\n"
-            f"From: {user.first_name}\n"
-            f"User ID: {user.id}\n\n"
-            f"Report: {' '.join(context.args)}"
+            OWNER_ID,
+            f"📩 SPONGY REPORT\nFrom: {update.effective_user.first_name}\n"
+            f"ID: {update.effective_user.id}\n\n"
+            + " ".join(context.args)
         )
-
-        await update.effective_message.reply_text(
-            "✅ Your report has been sent to the owner."
-        )
-
+        await update.effective_message.reply_text("Report sent.")
     except Exception:
-        logger.exception("Report error")
-        await reply_error(update, "Couldn't send your report.")
+        await update.effective_message.reply_text("Couldn't send report.")
 
 
 # ==========================================================
-# MEMBER TRACKING AND ERROR HANDLING
+# MAINTENANCE GATE AND ERROR HANDLER
 # ==========================================================
 
-async def track_activity(update, context):
-    message = update.effective_message
-    user = update.effective_user
-    chat = update.effective_chat
-
-    if message and user and chat and chat.type in GROUP_TYPES:
-        try:
-            save_member(chat.id, user)
-        except Exception:
-            logger.exception("Member tracking error")
+async def maintenance_gate(update, context):
+    if not update.effective_message or not update.effective_user:
+        return
+    if owner_only(update):
+        return
+    with db() as con:
+        row = con.execute(
+            "SELECT value FROM bot_settings WHERE key='maintenance'"
+        ).fetchone()
+    if row and row[0] == "on":
+        await update.effective_message.reply_text(
+            "🔧 SPONGY is currently under maintenance. Please try later."
+        )
+        raise RuntimeError("Maintenance mode")
 
 
 async def error_handler(update, context):
-    logger.error(
-        "An error occurred while processing an update:",
-        exc_info=context.error
-    )
+    logger.error("Unhandled error: %s", context.error)
 
 
 # ==========================================================
-# START SPONGY
+# COMMAND REGISTRATION
 # ==========================================================
 
 def main():
     if not TOKEN:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing!")
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing.")
 
-    init_database()
+    init_db()
 
     app = Application.builder().token(TOKEN).build()
 
-    # Record group members.
     app.add_handler(
-        MessageHandler(filters.ALL, track_activity),
+        MessageHandler(filters.ALL, track_message),
+        group=-2
+    )
+
+    app.add_handler(
+        MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, new_members),
         group=-1
     )
 
-    # Welcome new members.
     app.add_handler(
-        MessageHandler(
-            filters.StatusUpdate.NEW_CHAT_MEMBERS,
-            welcome_new_members
-        ),
-        group=0
+        CallbackQueryHandler(verify_callback, pattern=r"^verify:")
     )
 
-    # Automatic anti-link and anti-spam moderation.
     app.add_handler(
         MessageHandler(
             (filters.TEXT | filters.CAPTION) & ~filters.COMMAND,
-            moderate_group_message
+            moderate
         ),
         group=1
     )
@@ -1438,71 +1720,66 @@ def main():
     commands = {
         "start": start,
         "help": help_command,
+        "list": list_command,
         "about": about,
         "status": status,
 
-        "dog": dog,
-        "cat": cat,
-        "fox": fox,
-        "bird": bird,
-        "anime": anime,
-        "waifu": waifu,
+        "dog": dog, "cat": cat, "fox": fox,
+        "bird": bird, "anime": anime, "waifu": waifu,
 
-        "meme": meme,
-        "gif": gif,
-        "joke": joke,
-        "fact": fact,
-        "quote": quote,
-        "truth": truth,
-        "dare": dare,
-        "8ball": eightball,
+        "meme": meme, "gif": gif, "joke": joke,
+        "fact": fact, "quote": quote, "truth": truth,
+        "dare": dare, "8ball": eightball,
 
-        "slap": slap,
-        "hug": hug,
-        "kiss": kiss,
-        "pat": pat,
-        "kill": kill,
-        "ship": ship,
+        "slap": slap, "hug": hug, "kiss": kiss,
+        "pat": pat, "kill": kill, "ship": ship,
+        "roast": roast, "compliment": compliment,
 
-        "kick": kick,
-        "ban": ban,
-        "unban": unban,
-        "mute": mute,
-        "unmute": unmute,
-        "warn": warn,
-        "resetwarns": resetwarns,
-        "promote": promote,
-        "demote": demote,
-        "admins": admins,
-        "tagall": tagall,
-        "del": delete_reply,
-        "purge": purge,
+        "guess": guess, "rps": rps, "quiz": quiz,
+        "answer": answer,
 
-        "antilink": antilink,
-        "antispam": antispam,
-        "welcome": welcome_toggle,
-        "setwelcome": setwelcome,
-        "rules": rules,
-        "setrules": setrules,
-        "settings": settings,
+        "kick": kick, "ban": ban, "unban": unban,
+        "mute": mute, "unmute": unmute, "warn": warn,
+        "resetwarns": resetwarns, "promote": promote,
+        "demote": demote, "admins": admins,
+        "tagall": tagall, "del": delete_reply, "purge": purge,
 
-        "id": get_id,
-        "info": info,
-        "ping": ping,
-        "owner": owner,
-        "report": report
+        "antilink": antilink, "antispam": antispam,
+        "antiraid": antiraid, "verify": verify_toggle,
+        "welcome": welcome_toggle, "setwelcome": setwelcome,
+        "rules": rules, "setrules": setrules, "settings": settings,
+
+        "stats": stats, "rank": rank, "leaderboard": leaderboard,
+
+        "suggest": suggest, "poll": poll, "faq": faq,
+        "setfaq": setfaq, "ask": ask,
+
+        "birthday": birthday, "birthdays": birthdays,
+        "schedule": schedule,
+
+        "owner": owner, "ownerpanel": ownerpanel,
+        "broadcast": broadcast, "maintenance": maintenance,
+        "logs": logs_command, "backup": backup,
+        "globalban": globalban, "globalunban": globalunban,
+
+        "id": get_id, "info": info, "ping": ping, "report": report
     }
 
-    for command, function in commands.items():
-        app.add_handler(CommandHandler(command, function))
+    for name, function in commands.items():
+        app.add_handler(CommandHandler(name, function))
 
     app.add_error_handler(error_handler)
 
-    logger.info("SPONGY V3 is starting!")
+    if app.job_queue:
+        app.job_queue.run_repeating(
+            scheduled_job, interval=30, first=10
+        )
+        app.job_queue.run_repeating(
+            birthday_job, interval=3600, first=20
+        )
 
-    app.run_polling(
-        allowed_updates=Update.ALL_TYPES
-    )
+    logger.info("SPONGY V4 starting")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
