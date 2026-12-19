@@ -1,5 +1,8 @@
+
 import os
 import logging
+import requests
+
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -11,12 +14,14 @@ logging.basicConfig(level=logging.INFO)
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🔥 Welcome to SPONGY!\n\n"
-        "Your multipurpose assistant is online.\n"
-        "Type /help to explore my commands."
+        "Your multipurpose group bot is online.\n"
+        "Type /help to see my commands."
     )
+
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
@@ -24,18 +29,63 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/start - Start SPONGY\n"
         "/help - Show commands\n"
         "/about - About SPONGY\n"
-        "/status - Check bot status"
+        "/status - Check bot status\n"
+        "/dog - Random dog picture 🐶\n"
+        "/cat - Random cat picture 🐱"
     )
+
 
 async def about(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "SPONGY is a multipurpose assistant. 🚀"
+        "SPONGY is a multipurpose entertainment and group management bot! 🔥"
     )
+
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "✅ SPONGY is running normally!"
     )
+
+
+async def dog(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        response = requests.get(
+            "https://dog.ceo/api/breeds/image/random",
+            timeout=15
+        )
+        response.raise_for_status()
+        image_url = response.json()["message"]
+
+        await update.message.reply_photo(
+            photo=image_url,
+            caption="🐶 Here's your random dog picture!"
+        )
+    except Exception:
+        logging.exception("Dog image error")
+        await update.message.reply_text(
+            "Couldn't fetch a dog picture. Try again!"
+        )
+
+
+async def cat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        response = requests.get(
+            "https://api.thecatapi.com/v1/images/search",
+            timeout=15
+        )
+        response.raise_for_status()
+        image_url = response.json()[0]["url"]
+
+        await update.message.reply_photo(
+            photo=image_url,
+            caption="🐱 Here's your random cat picture!"
+        )
+    except Exception:
+        logging.exception("Cat image error")
+        await update.message.reply_text(
+            "Couldn't fetch a cat picture. Try again!"
+        )
+
 
 def main():
     if not TOKEN:
@@ -47,9 +97,13 @@ def main():
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("about", about))
     app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("dog", dog))
+    app.add_handler(CommandHandler("cat", cat))
 
     print("🔥 SPONGY IS ONLINE!")
+
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
