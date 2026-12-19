@@ -1,0 +1,16 @@
+{
+  "name": "spongy-whatsapp",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "whatsapp.js",
+  "scripts": {
+    "start": "node whatsapp.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.2.4",
+    "pino": "^9.6.0"
+  }
+}
