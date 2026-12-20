@@ -1,7 +1,8 @@
 
 import makeWASocket, {
   DisconnectReason,
-  useMultiFileAuthState
+  useMultiFileAuthState,
+  jidNormalizedUser
 } from "@whiskeysockets/baileys";
 
 import pino from "pino";
@@ -21,8 +22,20 @@ function sendJson(response, status, data) {
     "Content-Type": "application/json",
     "Cache-Control": "no-store"
   });
-
   response.end(JSON.stringify(data));
+}
+
+function isSelfChat(sock, jid) {
+  if (!sock.user?.id || !jid) return false;
+
+  const ownIds = [
+    sock.user.id,
+    sock.user.lid
+  ].filter(Boolean);
+
+  return ownIds.some(
+    id => jidNormalizedUser(id) === jidNormalizedUser(jid)
+  );
 }
 
 async function connectWhatsApp(phone, requestCode = false) {
@@ -30,21 +43,22 @@ async function connectWhatsApp(phone, requestCode = false) {
 
   await fs.mkdir(folder, { recursive: true });
 
-  const { state, saveCreds } = await useMultiFileAuthState(folder);
+  const { state, saveCreds } =
+    await useMultiFileAuthState(folder);
 
   const sock = makeWASocket({
     auth: state,
     logger,
     markOnlineOnConnect: false,
     syncFullHistory: false,
-    browser: ["SPONGY", "Chrome", "2.0.0"]
+    browser: ["SPONGY", "Chrome", "3.1.0"]
   });
 
   sessions.set(phone, { sock, state });
 
   sock.ev.on("creds.update", saveCreds);
 
-  sock.ev.on("connection.update", async (update) => {
+  sock.ev.on("connection.update", async update => {
     const { connection, lastDisconnect } = update;
 
     if (connection === "open") {
@@ -58,13 +72,13 @@ async function connectWhatsApp(phone, requestCode = false) {
       sessions.delete(phone);
 
       if (statusCode !== DisconnectReason.loggedOut) {
-        console.log(`Reconnecting SPONGY session: ${phone}`);
+        console.log(`Reconnecting SPONGY: ${phone}`);
 
         setTimeout(() => {
           connectWhatsApp(phone).catch(console.error);
         }, 5000);
       } else {
-        console.log(`WhatsApp session logged out: ${phone}`);
+        console.log(`WhatsApp logged out: ${phone}`);
       }
     }
   });
@@ -74,11 +88,19 @@ async function connectWhatsApp(phone, requestCode = false) {
 
     for (const message of messages) {
       try {
-        if (!message.message || message.key.fromMe) continue;
+        if (!message.message) continue;
 
         const jid = message.key.remoteJid;
 
         if (!jid || jid === "status@broadcast") continue;
+
+        // Allow commands from the account's own
+        // Message yourself chat only.
+        const selfChat = isSelfChat(sock, jid);
+
+        if (message.key.fromMe && !selfChat) {
+          continue;
+        }
 
         let content = message.message;
 
@@ -100,7 +122,7 @@ async function connectWhatsApp(phone, requestCode = false) {
           content.videoMessage?.caption ||
           "";
 
-        if (!text) continue;
+        if (!text.trim()) continue;
 
         const parts = text.trim().split(/\s+/);
         const command = parts[0].toLowerCase();
@@ -115,13 +137,16 @@ async function connectWhatsApp(phone, requestCode = false) {
               "👑 SPONGY WHATSAPP",
               "",
               "Available commands:",
+              "",
               "/help - Show commands",
               "/ping - Check SPONGY",
               "/joke - Get a joke",
               "/8ball - Ask a question",
               "/about - About SPONGY",
               "",
-              "More features are coming! 🔥"
+              "Created by 𝕷𝖔𝖗𝖉 𝕾𝖕𝖔𝖓𝖌𝖊𝕭𝖔𝖇.",
+              "",
+              "More features coming soon! 🔥"
             ].join("\n");
             break;
 
@@ -133,10 +158,13 @@ async function connectWhatsApp(phone, requestCode = false) {
             const jokes = [
               "Why did the computer go to the doctor? It had a virus! 😂",
               "Why was the smartphone wearing glasses? It lost its contacts! 🤣",
-              "Why did the programmer quit? Because they didn't get arrays! 😂"
+              "Why did the programmer quit? Because they didn't get arrays! 😂",
+              "Why do programmers prefer dark mode? Because light attracts bugs! 🐛"
             ];
 
-            reply = jokes[Math.floor(Math.random() * jokes.length)];
+            reply = jokes[
+              Math.floor(Math.random() * jokes.length)
+            ];
             break;
           }
 
@@ -153,26 +181,28 @@ async function connectWhatsApp(phone, requestCode = false) {
             reply = args.length
               ? answers[Math.floor(Math.random() * answers.length)]
               : "Ask me a question after /8ball.";
-
             break;
           }
 
           case "/about":
             reply =
               "👑 SPONGY is a multipurpose WhatsApp bot.\n" +
-              "Created by 𝕷𝖔𝖗𝖉 𝕾𝖕𝖔𝖓𝖌𝖊𝕭𝖔𝖇.";
+              "Created by 𝕷𝖔𝖗𝖉 𝕾𝖕𝖔𝖓𝖌𝖊𝕭𝖔𝖇.\n\n" +
+              "Your multipurpose assistant is here! 🔥";
             break;
         }
 
         if (reply) {
-          await sock.sendMessage(
-            jid,
-            { text: reply },
-            { quoted: message }
-          );
+          await sock.sendMessage(jid, {
+            text: reply
+          });
         }
+
       } catch (error) {
-        console.error("Message handling error:", error.message);
+        console.error(
+          "Message handling error:",
+          error.message
+        );
       }
     }
   });
@@ -226,7 +256,8 @@ async function startSavedSessions() {
 }
 
 const server = http.createServer(async (request, response) => {
-  // CORS support for Hoppscotch
+
+  // CORS support
   response.setHeader("Access-Control-Allow-Origin", "*");
   response.setHeader(
     "Access-Control-Allow-Methods",
@@ -253,7 +284,7 @@ const server = http.createServer(async (request, response) => {
       name: "SPONGY",
       service: "WhatsApp Bot",
       status: "online",
-      version: "3.0.0",
+      version: "3.1.0",
       message: "Welcome to SPONGY! 👑",
       endpoints: {
         homepage: "/",
@@ -273,8 +304,9 @@ const server = http.createServer(async (request, response) => {
     });
   }
 
-  // WhatsApp pairing
+  // Pairing endpoint
   if (request.method === "POST" && pathname === "/pair") {
+
     if (!API_KEY) {
       return sendJson(response, 503, {
         error: "Pairing API key has not been configured."
@@ -282,8 +314,7 @@ const server = http.createServer(async (request, response) => {
     }
 
     if (
-      request.headers.authorization !==
-      `Bearer ${API_KEY}`
+      request.headers.authorization !== `Bearer ${API_KEY}`
     ) {
       return sendJson(response, 401, {
         error: "Unauthorized"
