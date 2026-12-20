@@ -7,7 +7,7 @@ COPY package.json ./
 
 RUN npm install --omit=dev
 
-COPY whatsapp.js ./
+COPY . .
 
 EXPOSE 8080
 
