@@ -18,9 +18,11 @@ const logger = pino({ level: "silent" });
 
 async function connectWhatsApp(phone, requestCode = false) {
   const folder = path.join(SESSION_DIR, phone);
+
   await fs.mkdir(folder, { recursive: true });
 
-  const { state, saveCreds } = await useMultiFileAuthState(folder);
+  const { state, saveCreds } =
+    await useMultiFileAuthState(folder);
 
   const sock = makeWASocket({
     auth: state,
@@ -48,13 +50,13 @@ async function connectWhatsApp(phone, requestCode = false) {
       sessions.delete(phone);
 
       if (statusCode !== DisconnectReason.loggedOut) {
-        console.log(`Reconnecting SPONGY session: ${phone}`);
+        console.log(`Reconnecting session: ${phone}`);
 
         setTimeout(() => {
           connectWhatsApp(phone).catch(console.error);
         }, 5000);
       } else {
-        console.log(`WhatsApp session logged out: ${phone}`);
+        console.log(`Session logged out: ${phone}`);
       }
     }
   });
@@ -112,7 +114,7 @@ async function connectWhatsApp(phone, requestCode = false) {
               "/8ball - Ask a question",
               "/about - About SPONGY",
               "",
-              "More features are coming! 🔥"
+              "More features coming soon! 🔥"
             ].join("\n");
             break;
 
@@ -165,17 +167,13 @@ async function connectWhatsApp(phone, requestCode = false) {
           );
         }
       } catch (error) {
-        console.error(
-          "Message handling error:",
-          error.message
-        );
+        console.error("Message handling error:", error.message);
       }
     }
   });
 
   if (requestCode && !state.creds.registered) {
-    const code = await sock.requestPairingCode(phone);
-    return code;
+    return await sock.requestPairingCode(phone);
   }
 
   return null;
@@ -215,7 +213,8 @@ async function startSavedSessions() {
     } catch (error) {
       console.error(
         "Could not restore session:",
-        folder.name
+        folder.name,
+        error.message
       );
     }
   }
@@ -223,28 +222,47 @@ async function startSavedSessions() {
 
 function sendJson(response, status, data) {
   response.writeHead(status, {
-    "Content-Type": "application/json",
+    "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store"
   });
 
-  response.end(JSON.stringify(data));
+  response.end(JSON.stringify(data, null, 2));
 }
 
 const server = http.createServer(async (request, response) => {
-  if (
-    request.method === "GET" &&
-    request.url === "/health"
-  ) {
+  const pathname = new URL(
+    request.url || "/",
+    "http://localhost"
+  ).pathname;
+
+  // SPONGY HOMEPAGE
+  if (request.method === "GET" && pathname === "/") {
     return sendJson(response, 200, {
+      name: "SPONGY",
+      service: "WhatsApp Bot",
       status: "online",
-      service: "SPONGY WhatsApp"
+      version: "2.0.0",
+      message: "Welcome to SPONGY! 👑",
+      endpoints: {
+        homepage: "/",
+        health: "/health",
+        pairing: "POST /pair"
+      }
     });
   }
 
-  if (
-    request.method === "POST" &&
-    request.url === "/pair"
-  ) {
+  // HEALTH CHECK
+  if (request.method === "GET" && pathname === "/health") {
+    return sendJson(response, 200, {
+      status: "online",
+      service: "SPONGY WhatsApp",
+      uptime: Math.floor(process.uptime()),
+      activeSessions: sessions.size
+    });
+  }
+
+  // WHATSAPP PAIRING
+  if (request.method === "POST" && pathname === "/pair") {
     if (!API_KEY) {
       return sendJson(response, 503, {
         error: "Pairing API key has not been configured."
@@ -285,7 +303,7 @@ const server = http.createServer(async (request, response) => {
 
       if (sessions.has(phone)) {
         return sendJson(response, 409, {
-          error: "This number already has an active SPONGY session."
+          error: "This number already has an active session."
         });
       }
 
@@ -298,6 +316,7 @@ const server = http.createServer(async (request, response) => {
         instructions:
           "Open WhatsApp > Linked Devices > Link a Device > Link with phone number instead."
       });
+
     } catch (error) {
       console.error("Pairing error:", error.message);
 
@@ -308,21 +327,17 @@ const server = http.createServer(async (request, response) => {
   }
 
   return sendJson(response, 404, {
-    error: "Not found"
+    error: "Not found",
+    service: "SPONGY WhatsApp"
   });
 });
 
 server.listen(PORT, "0.0.0.0", async () => {
-  console.log(
-    `SPONGY WhatsApp service listening on port ${PORT}`
-  );
+  console.log(`SPONGY WhatsApp listening on port ${PORT}`);
 
   try {
     await startSavedSessions();
   } catch (error) {
-    console.error(
-      "Session restoration error:",
-      error.message
-    );
+    console.error("Session restoration error:", error.message);
   }
 });
