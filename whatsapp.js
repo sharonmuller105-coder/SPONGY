@@ -16,20 +16,28 @@ const SESSION_DIR = process.env.SPONGY_SESSIONS_DIR || "./sessions";
 const sessions = new Map();
 const logger = pino({ level: "silent" });
 
+function sendJson(response, status, data) {
+  response.writeHead(status, {
+    "Content-Type": "application/json",
+    "Cache-Control": "no-store"
+  });
+
+  response.end(JSON.stringify(data));
+}
+
 async function connectWhatsApp(phone, requestCode = false) {
   const folder = path.join(SESSION_DIR, phone);
 
   await fs.mkdir(folder, { recursive: true });
 
-  const { state, saveCreds } =
-    await useMultiFileAuthState(folder);
+  const { state, saveCreds } = await useMultiFileAuthState(folder);
 
   const sock = makeWASocket({
     auth: state,
     logger,
     markOnlineOnConnect: false,
     syncFullHistory: false,
-    browser: ["SPONGY", "Chrome", "1.0.0"]
+    browser: ["SPONGY", "Chrome", "2.0.0"]
   });
 
   sessions.set(phone, { sock, state });
@@ -50,13 +58,13 @@ async function connectWhatsApp(phone, requestCode = false) {
       sessions.delete(phone);
 
       if (statusCode !== DisconnectReason.loggedOut) {
-        console.log(`Reconnecting session: ${phone}`);
+        console.log(`Reconnecting SPONGY session: ${phone}`);
 
         setTimeout(() => {
           connectWhatsApp(phone).catch(console.error);
         }, 5000);
       } else {
-        console.log(`Session logged out: ${phone}`);
+        console.log(`WhatsApp session logged out: ${phone}`);
       }
     }
   });
@@ -104,17 +112,16 @@ async function connectWhatsApp(phone, requestCode = false) {
           case "/start":
           case "/help":
             reply = [
-              "👑 *SPONGY WHATSAPP*",
+              "👑 SPONGY WHATSAPP",
               "",
               "Available commands:",
-              "",
               "/help - Show commands",
               "/ping - Check SPONGY",
               "/joke - Get a joke",
               "/8ball - Ask a question",
               "/about - About SPONGY",
               "",
-              "More features coming soon! 🔥"
+              "More features are coming! 🔥"
             ].join("\n");
             break;
 
@@ -126,13 +133,10 @@ async function connectWhatsApp(phone, requestCode = false) {
             const jokes = [
               "Why did the computer go to the doctor? It had a virus! 😂",
               "Why was the smartphone wearing glasses? It lost its contacts! 🤣",
-              "Why did the programmer quit? Because they didn't get arrays! 😂",
-              "Why do programmers prefer dark mode? Because light attracts bugs! 🐛"
+              "Why did the programmer quit? Because they didn't get arrays! 😂"
             ];
 
-            reply = jokes[
-              Math.floor(Math.random() * jokes.length)
-            ];
+            reply = jokes[Math.floor(Math.random() * jokes.length)];
             break;
           }
 
@@ -149,6 +153,7 @@ async function connectWhatsApp(phone, requestCode = false) {
             reply = args.length
               ? answers[Math.floor(Math.random() * answers.length)]
               : "Ask me a question after /8ball.";
+
             break;
           }
 
@@ -220,28 +225,35 @@ async function startSavedSessions() {
   }
 }
 
-function sendJson(response, status, data) {
-  response.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store"
-  });
-
-  response.end(JSON.stringify(data, null, 2));
-}
-
 const server = http.createServer(async (request, response) => {
+  // CORS support for Hoppscotch
+  response.setHeader("Access-Control-Allow-Origin", "*");
+  response.setHeader(
+    "Access-Control-Allow-Methods",
+    "GET, POST, OPTIONS"
+  );
+  response.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization"
+  );
+
+  if (request.method === "OPTIONS") {
+    response.writeHead(204);
+    return response.end();
+  }
+
   const pathname = new URL(
-    request.url || "/",
+    request.url,
     "http://localhost"
   ).pathname;
 
-  // SPONGY HOMEPAGE
+  // Homepage
   if (request.method === "GET" && pathname === "/") {
     return sendJson(response, 200, {
       name: "SPONGY",
       service: "WhatsApp Bot",
       status: "online",
-      version: "2.0.0",
+      version: "3.0.0",
       message: "Welcome to SPONGY! 👑",
       endpoints: {
         homepage: "/",
@@ -251,7 +263,7 @@ const server = http.createServer(async (request, response) => {
     });
   }
 
-  // HEALTH CHECK
+  // Health check
   if (request.method === "GET" && pathname === "/health") {
     return sendJson(response, 200, {
       status: "online",
@@ -261,7 +273,7 @@ const server = http.createServer(async (request, response) => {
     });
   }
 
-  // WHATSAPP PAIRING
+  // WhatsApp pairing
   if (request.method === "POST" && pathname === "/pair") {
     if (!API_KEY) {
       return sendJson(response, 503, {
@@ -270,7 +282,8 @@ const server = http.createServer(async (request, response) => {
     }
 
     if (
-      request.headers.authorization !== `Bearer ${API_KEY}`
+      request.headers.authorization !==
+      `Bearer ${API_KEY}`
     ) {
       return sendJson(response, 401, {
         error: "Unauthorized"
@@ -303,7 +316,7 @@ const server = http.createServer(async (request, response) => {
 
       if (sessions.has(phone)) {
         return sendJson(response, 409, {
-          error: "This number already has an active session."
+          error: "This number already has an active SPONGY session."
         });
       }
 
@@ -327,17 +340,21 @@ const server = http.createServer(async (request, response) => {
   }
 
   return sendJson(response, 404, {
-    error: "Not found",
-    service: "SPONGY WhatsApp"
+    error: "Not found"
   });
 });
 
 server.listen(PORT, "0.0.0.0", async () => {
-  console.log(`SPONGY WhatsApp listening on port ${PORT}`);
+  console.log(
+    `SPONGY WhatsApp listening on port ${PORT}`
+  );
 
   try {
     await startSavedSessions();
   } catch (error) {
-    console.error("Session restoration error:", error.message);
+    console.error(
+      "Session restoration error:",
+      error.message
+    );
   }
 });
