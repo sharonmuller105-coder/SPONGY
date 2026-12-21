@@ -3,11 +3,15 @@ FROM node:22-alpine
 
 WORKDIR /app
 
-COPY . .
+RUN apk add --no-cache ffmpeg
 
-RUN echo "===== SPONGY BUILD FILE CHECK =====" && ls -la /app && test -f /app/whatsapp.js
+COPY package*.json ./
 
 RUN npm install --omit=dev
+
+COPY . .
+
+RUN test -f /app/whatsapp.js
 
 EXPOSE 8080
 
