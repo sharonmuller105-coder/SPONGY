@@ -1,4 +1,3 @@
-
 import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
@@ -16,7 +15,9 @@ const API_KEY = process.env.SPONGY_PAIR_API_KEY || "";
 const OWNER_ID = process.env.SPONGY_OWNER_ID || "";
 const SESSION_DIR = process.env.SPONGY_SESSIONS_DIR || "./sessions";
 const PREFIX = ".";
-const VERSION = "6.1.0";
+const VERSION = "6.2.0";
+const BANNER_URL = "https://raw.githubusercontent.com/Sharonmuller105-coder/SPONGY/main/IMG_5978.jpeg";
+let bannerBuffer = null;
 
 const sessions = new Map();
 const databases = new Map();
@@ -33,16 +34,16 @@ const logger = pino({ level: "silent" });
 let maintenanceMode = false;
 
 const jokes = [
-  "Why did the computer go to the doctor? It had a virus! 😂",
-  "Why do programmers prefer dark mode? Because light attracts bugs! 🐛",
-  "Why was the smartphone wearing glasses? It lost its contacts! 🤣",
+  "Why did the computer go to the doctor? It had a virus! ð",
+  "Why do programmers prefer dark mode? Because light attracts bugs! ð",
+  "Why was the smartphone wearing glasses? It lost its contacts! ð¤£",
   "Why did the programmer quit? Because they didn't get arrays!",
-  "I told my computer I needed a break. It froze! 😂",
-  "Why do Java developers wear glasses? Because they don't C#! 😂"
+  "I told my computer I needed a break. It froze! ð",
+  "Why do Java developers wear glasses? Because they don't C#! ð"
 ];
 
 const quotes = [
-  "Great things take time. Keep building. 👑",
+  "Great things take time. Keep building. ð",
   "Your future needs your focus, not your fear.",
   "Discipline will take you where motivation cannot.",
   "Be so good they cannot ignore you.",
@@ -67,7 +68,7 @@ const truths = [
 ];
 
 const dares = [
-  "Send your funniest selfie! 😂",
+  "Send your funniest selfie! ð",
   "Sing your favourite song for 20 seconds.",
   "Tell someone something nice.",
   "Use only emojis for your next five messages.",
@@ -75,11 +76,11 @@ const dares = [
 ];
 
 const answers = [
-  "Definitely yes. 🔮",
+  "Definitely yes. ð®",
   "No doubt about it.",
   "Maybe. Ask again later.",
   "The signs point to yes.",
-  "Absolutely not. 😂",
+  "Absolutely not. ð",
   "I wouldn't count on it."
 ];
 
@@ -95,22 +96,22 @@ const quizzes = [
   { q: "What is the capital of France?", a: "paris" },
   { q: "How many sides does a hexagon have?", a: "6" },
   { q: "Which planet is known as the Red Planet?", a: "mars" },
-  { q: "What is 12 × 8?", a: "96" },
+  { q: "What is 12 Ã 8?", a: "96" },
   { q: "Which ocean is the largest?", a: "pacific" }
 ];
 
 const reactions = {
-  hug: { category: "hug", caption: "🫂 A big virtual hug!" },
-  slap: { category: "slap", caption: "👋 A playful slap! 😂" },
-  kiss: { category: "kiss", caption: "💋 Sending a kiss!" },
-  pat: { category: "pat", caption: "🤚 A gentle head pat!" },
-  cuddle: { category: "cuddle", caption: "🥰 Cuddle time!" },
-  dance: { category: "dance", caption: "💃 SPONGY is dancing!" },
-  cry: { category: "cry", caption: "😭 Someone needs a hug." },
-  happy: { category: "happy", caption: "✨ Happiness overload!" },
-  bite: { category: "bite", caption: "😈 A playful bite!" },
-  wink: { category: "wink", caption: "😉 SPONGY winked at you!" },
-  bonk: { category: "bonk", caption: "🔨 BONK! 😂" }
+  hug: { category: "hug", caption: "ð« A big virtual hug!" },
+  slap: { category: "slap", caption: "ð A playful slap! ð" },
+  kiss: { category: "kiss", caption: "ð Sending a kiss!" },
+  pat: { category: "pat", caption: "ð¤ A gentle head pat!" },
+  cuddle: { category: "cuddle", caption: "ð¥° Cuddle time!" },
+  dance: { category: "dance", caption: "ð SPONGY is dancing!" },
+  cry: { category: "cry", caption: "ð­ Someone needs a hug." },
+  happy: { category: "happy", caption: "â¨ Happiness overload!" },
+  bite: { category: "bite", caption: "ð A playful bite!" },
+  wink: { category: "wink", caption: "ð SPONGY winked at you!" },
+  bonk: { category: "bonk", caption: "ð¨ BONK! ð" }
 };
 
 function pick(items) {
@@ -156,7 +157,7 @@ function defaultGroup() {
     antiflood: false,
     antiraid: false,
     antidemote: false,
-    welcomeText: "Welcome {name} to {group}! 👑",
+    welcomeText: "Welcome {name} to {group}! ð",
     rules: "Respect everyone. No spam or unwanted links.",
     warnings: {},
     mutes: {},
@@ -304,7 +305,7 @@ async function fetchJson(url, timeout = 12000) {
   const response = await fetch(url, {
     signal: AbortSignal.timeout(timeout),
     headers: {
-      "User-Agent": "SPONGY-WhatsApp-Bot/6.1",
+      "User-Agent": "SPONGY-WhatsApp-Bot/6.2",
       Accept: "application/json"
     }
   });
@@ -319,7 +320,7 @@ async function fetchJson(url, timeout = 12000) {
 async function downloadMedia(url) {
   const response = await fetch(url, {
     signal: AbortSignal.timeout(20000),
-    headers: { "User-Agent": "SPONGY-WhatsApp-Bot/6.1" }
+    headers: { "User-Agent": "SPONGY-WhatsApp-Bot/6.2" }
   });
 
   if (!response.ok) throw new Error("Could not download media.");
@@ -341,6 +342,53 @@ async function sendImage(sock, jid, message, url, caption) {
     { image: buffer, caption },
     { quoted: message }
   );
+}
+
+async function getBannerBuffer() {
+  if (bannerBuffer) return bannerBuffer;
+  try {
+    bannerBuffer = await downloadMedia(BANNER_URL);
+    return bannerBuffer;
+  } catch (error) {
+    console.error("SPONGY banner error:", error.message);
+    return null;
+  }
+}
+
+async function sendBanner(sock, jid, message, caption, mentions = []) {
+  const image = await getBannerBuffer();
+  if (!image) {
+    return sendReply(sock, jid, message, caption,
+      mentions.length ? { mentions } : {});
+  }
+  return sock.sendMessage(jid, {
+    image,
+    caption,
+    ...(mentions.length ? { mentions } : {})
+  }, message ? { quoted: message } : {});
+}
+
+async function searchMusic(query) {
+  const buildUrl = country =>
+    `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=song&limit=10&country=${country}`;
+
+  let data = await fetchJson(buildUrl("ng"), 12000);
+  if (!Array.isArray(data.results) || data.results.length === 0) {
+    data = await fetchJson(buildUrl("us"), 12000);
+  }
+
+  const tracks = (data.results || []).filter(track =>
+    track.wrapperType === "track" &&
+    track.kind === "song" &&
+    track.trackName &&
+    track.artistName &&
+    track.trackViewUrl
+  );
+
+  if (!tracks.length) {
+    throw new Error("No matching song was found in the music catalogue.");
+  }
+  return tracks[0];
 }
 
 function convertGifToMp4(gifBuffer) {
@@ -441,7 +489,7 @@ async function sendReaction(sock, jid, message, command, targets) {
   const gif = await downloadMedia(item.url);
   const mp4 = await convertGifToMp4(gif);
 
-  let caption = `👑 *SPONGY V6.1*\n${reaction.caption}`;
+  let caption = `ð *SPONGY V6.2*\n${reaction.caption}`;
 
   if (targets.length) {
     caption += `\n\nFor: @${targets[0].split("@")[0]}`;
@@ -567,56 +615,60 @@ function addXP(group, member, amount = 5) {
 
 function commandHelp() {
   return [
-    "╭━━━━━━━━━━━━━━━━━━━━━━╮",
-    "       👑 *SPONGY V6.1* 👑",
+    "â­âââââââââââââââââââââââ®",
+    "       ð *SPONGY V6.2* ð",
     "   Your WhatsApp companion",
-    "╰━━━━━━━━━━━━━━━━━━━━━━╯",
+    "â°âââââââââââââââââââââââ¯",
     "",
-    "🎮 *ENTERTAINMENT*",
-    "`.joke` · `.meme` · `.quote`",
-    "`.fact` · `.truth` · `.dare`",
-    "`.8ball question` · `.ship`",
-    "`.quiz` · `.riddle` · `.guessnumber`",
+    "ðµ *MUSIC*",
+    "`.play song title artiste name`",
+    "Search a song and get official listening links.",
     "",
-    "💞 *GIF REACTIONS*",
-    "`.hug` · `.slap` · `.kiss`",
-    "`.pat` · `.cuddle` · `.dance`",
-    "`.cry` · `.happy` · `.bite`",
-    "`.wink` · `.bonk`",
+    "ð® *ENTERTAINMENT*",
+    "`.joke` Â· `.meme` Â· `.quote`",
+    "`.fact` Â· `.truth` Â· `.dare`",
+    "`.8ball question` Â· `.ship`",
+    "`.quiz` Â· `.riddle` Â· `.guessnumber`",
     "",
-    "🌸 *ANIME & IMAGES*",
-    "`.anime` · `.waifu`",
+    "ð *GIF REACTIONS*",
+    "`.hug` Â· `.slap` Â· `.kiss`",
+    "`.pat` Â· `.cuddle` Â· `.dance`",
+    "`.cry` Â· `.happy` Â· `.bite`",
+    "`.wink` Â· `.bonk`",
     "",
-    "🛡️ *GROUP ADMIN*",
-    "`.kick` · `.ban` · `.promote` · `.demote`",
-    "`.admins` · `.tagall` · `.tagadmins`",
-    "`.del` · `.warn` · `.warnlist`",
-    "`.resetwarns` · `.clearwarns`",
-    "`.groupmute` · `.groupunmute`",
-    "`.groupid` · `.groupinfo`",
-    "`.setname` · `.setdesc` · `.poll`",
+    "ð¸ *ANIME & IMAGES*",
+    "`.anime` Â· `.waifu`",
     "",
-    "🔇 *MUTE SYSTEM*",
-    "`.mute` · `.tempmute` · `.unmute` · `.muted`",
+    "ð¡ï¸ *GROUP ADMIN*",
+    "`.kick` Â· `.ban` Â· `.promote` Â· `.demote`",
+    "`.admins` Â· `.tagall` Â· `.tagadmins`",
+    "`.del` Â· `.warn` Â· `.warnlist`",
+    "`.resetwarns` Â· `.clearwarns`",
+    "`.groupmute` Â· `.groupunmute`",
+    "`.groupid` Â· `.groupinfo`",
+    "`.setname` Â· `.setdesc` Â· `.poll`",
     "",
-    "🔐 *GROUP SECURITY*",
-    "`.antilink on/off` · `.antispam on/off`",
-    "`.antibug on/off` · `.antinumberbug on/off`",
-    "`.antiflood on/off` · `.antiraid on/off`",
+    "ð *MUTE SYSTEM*",
+    "`.mute` Â· `.tempmute` Â· `.unmute` Â· `.muted`",
+    "",
+    "ð *GROUP SECURITY*",
+    "`.antilink on/off` Â· `.antispam on/off`",
+    "`.antibug on/off` Â· `.antinumberbug on/off`",
+    "`.antiflood on/off` Â· `.antiraid on/off`",
     "`.antidemote on/off/status`",
-    "`.welcome on/off` · `.setwelcome`",
-    "`.rules` · `.setrules` · `.settings`",
+    "`.welcome on/off` Â· `.setwelcome`",
+    "`.rules` Â· `.setrules` Â· `.settings`",
     "",
-    "🏆 *LEVELS & REWARDS*",
-    "`.rank` · `.top` · `.daily`",
+    "ð *LEVELS & REWARDS*",
+    "`.rank` Â· `.top` Â· `.daily`",
     "",
-    "👑 *SPONGY*",
-    "`.start` · `.help` · `.menu`",
-    "`.ping` · `.status` · `.about`",
-    "`.owner` · `.id` · `.system`",
+    "ð *SPONGY*",
+    "`.start` Â· `.help` Â· `.menu`",
+    "`.ping` Â· `.status` Â· `.about`",
+    "`.owner` Â· `.id` Â· `.system`",
     "`.maintenance on/off`",
     "",
-    "Created by 𝕷𝖔𝖗𝖉 𝕾𝖕𝖔𝖓𝖌𝖊𝕭𝖔𝖇"
+    "Created by ð·ððð ð¾ðððððð­ðð"
   ].join("\n");
 }
 
@@ -696,7 +748,7 @@ async function connectWhatsApp(phone, requestCode = false) {
                 );
 
                 await sock.sendMessage(update.id, {
-                  text: `🛡️ @${participant.split("@")[0]} is protected by SPONGY's 14-day admin protection.`,
+                  text: `ð¡ï¸ @${participant.split("@")[0]} is protected by SPONGY's 14-day admin protection.`,
                   mentions: [participant]
                 });
               } catch (error) {
@@ -729,7 +781,7 @@ async function connectWhatsApp(phone, requestCode = false) {
               await saveDB(phone);
 
               await sock.sendMessage(update.id, {
-                text: "🚨 *SPONGY ANTI-RAID*\n\nA sudden wave of joins was detected. The group has temporarily been restricted to admins. An admin can use `.groupunmute` to reopen it."
+                text: "ð¨ *SPONGY ANTI-RAID*\n\nA sudden wave of joins was detected. The group has temporarily been restricted to admins. An admin can use `.groupunmute` to reopen it."
               });
             } catch (error) {
               console.error("Anti-raid error:", error.message);
@@ -747,10 +799,13 @@ async function connectWhatsApp(phone, requestCode = false) {
               .replaceAll("{name}", `@${number}`)
               .replaceAll("{group}", metadata.subject || "the group");
 
-            await sock.sendMessage(update.id, {
-              text: `╭━━━ 👑 *SPONGY V6.1* 👑 ━━━╮\n\n👋 ${welcome}\n\nWelcome to the family! 🌊\n╰━━━━━━━━━━━━━━━━━━━━━━╯`,
-              mentions: [participant]
-            });
+            await sendBanner(
+              sock,
+              update.id,
+              null,
+              `â­âââ ð *SPONGY V6.2* ð ââââ®\n\nð ${welcome}\n\nWelcome to the family! ð\nâ°âââââââââââââââââââââââ¯`,
+              [participant]
+            );
           }
         }
       }
@@ -804,7 +859,7 @@ async function connectWhatsApp(phone, requestCode = false) {
           if (text.startsWith(PREFIX)) {
             await sendReply(
               sock, jid, message,
-              "🔧 SPONGY is currently in maintenance mode. Please try again later."
+              "ð§ SPONGY is currently in maintenance mode. Please try again later."
             );
           }
           continue;
@@ -818,7 +873,7 @@ async function connectWhatsApp(phone, requestCode = false) {
 
             await sendReply(
               sock, jid, message,
-              "🛡️ SPONGY detected a suspicious message format. Please avoid sending unusually large or malformed text."
+              "ð¡ï¸ SPONGY detected a suspicious message format. Please avoid sending unusually large or malformed text."
             );
             continue;
           }
@@ -923,7 +978,7 @@ async function connectWhatsApp(phone, requestCode = false) {
                   gameSessions.delete(jid);
                   await sendReply(
                     sock, jid, message,
-                    `🎉 Correct! @${sender.split("@")[0]} guessed the number and won 20 points!`,
+                    `ð Correct! @${sender.split("@")[0]} guessed the number and won 20 points!`,
                     { mentions: [sender] }
                   );
                   addXP(group, sender, 20);
@@ -933,7 +988,7 @@ async function connectWhatsApp(phone, requestCode = false) {
                 gameSessions.delete(jid);
                 await sendReply(
                   sock, jid, message,
-                  `🎉 Correct answer, @${sender.split("@")[0]}!`,
+                  `ð Correct answer, @${sender.split("@")[0]}!`,
                   { mentions: [sender] }
                 );
                 addXP(group, sender, 15);
@@ -960,7 +1015,7 @@ async function connectWhatsApp(phone, requestCode = false) {
             await sendReaction(sock, jid, message, command, targets);
           } catch (error) {
             console.error("Reaction error:", error.message);
-            reply = "⚠️ I couldn't load that reaction right now. The GIF provider may be temporarily unavailable.";
+            reply = "â ï¸ I couldn't load that reaction right now. The GIF provider may be temporarily unavailable.";
           }
         }
 
@@ -972,11 +1027,41 @@ async function connectWhatsApp(phone, requestCode = false) {
             break;
 
           case "ping":
-            reply = "🏓 *SPONGY PONG!*\nI'm online and ready. ⚡";
+            reply = "ð *SPONGY PONG!*\nI'm online and ready. â¡";
             break;
 
+          case "play": {
+            const query = args.join(" ").trim();
+
+            if (!query) {
+              reply = "ðµ Usage: .play song title artiste name\nExample: .play Essence Wizkid";
+              break;
+            }
+
+            try {
+              const track = await searchMusic(query);
+              const youtubeMusicUrl =
+                `https://music.youtube.com/search?q=${encodeURIComponent(
+                  `${track.trackName} ${track.artistName}`
+                )}`;
+
+              reply =
+                `ðµ *SPONGY MUSIC SEARCH*\n\n` +
+                `ð¶ *Song:* ${track.trackName}\n` +
+                `ð¤ *Artist:* ${track.artistName}\n` +
+                `ð¿ *Album:* ${track.collectionName || "Unknown"}\n\n` +
+                `â¶ï¸ *Listen on Apple Music/iTunes:*\n${track.trackViewUrl}\n\n` +
+                `â¶ï¸ *Find it on YouTube Music:*\n${youtubeMusicUrl}\n\n` +
+                `_Choose a link to open the song in your music app._`;
+            } catch (error) {
+              console.error("Music search error:", error.message);
+              reply = "â ï¸ I couldn't find that song right now. Check the spelling and try again.";
+            }
+            break;
+          }
+
           case "joke":
-            reply = `😂 ${pick(jokes)}`;
+            reply = `ð ${pick(jokes)}`;
             break;
 
           case "meme": {
@@ -985,7 +1070,7 @@ async function connectWhatsApp(phone, requestCode = false) {
               if (data.url) {
                 await sendImage(
                   sock, jid, message, data.url,
-                  `😂 *${data.title || "SPONGY MEME"}*\n\nSource: ${data.subreddit || "Meme"}`
+                  `ð *${data.title || "SPONGY MEME"}*\n\nSource: ${data.subreddit || "Meme"}`
                 );
               } else {
                 reply = "Couldn't find a meme right now.";
@@ -997,24 +1082,24 @@ async function connectWhatsApp(phone, requestCode = false) {
           }
 
           case "quote":
-            reply = `💭 *SPONGY QUOTE*\n\n${pick(quotes)}`;
+            reply = `ð­ *SPONGY QUOTE*\n\n${pick(quotes)}`;
             break;
 
           case "fact":
-            reply = `🧠 *DID YOU KNOW?*\n\n${pick(facts)}`;
+            reply = `ð§  *DID YOU KNOW?*\n\n${pick(facts)}`;
             break;
 
           case "truth":
-            reply = `🎯 *TRUTH*\n\n${pick(truths)}`;
+            reply = `ð¯ *TRUTH*\n\n${pick(truths)}`;
             break;
 
           case "dare":
-            reply = `🔥 *DARE*\n\n${pick(dares)}`;
+            reply = `ð¥ *DARE*\n\n${pick(dares)}`;
             break;
 
           case "8ball":
             reply = args.length
-              ? `🔮 ${pick(answers)}`
+              ? `ð® ${pick(answers)}`
               : "Ask me a question. Example: `.8ball Will I become successful?`";
             break;
 
@@ -1023,8 +1108,8 @@ async function connectWhatsApp(phone, requestCode = false) {
             const percentage = Math.floor(Math.random() * 101);
 
             reply = targets.length
-              ? `💞 *SPONGY LOVE METER*\n\n@${sender.split("@")[0]} + @${targets[0].split("@")[0]}\n\nCompatibility: *${percentage}%* ${percentage >= 75 ? "💕 Perfect match!" : percentage >= 40 ? "💗 There's potential!" : "😂 SPONGY needs to investigate!"}`
-              : `💞 *SPONGY LOVE METER*\n\nCompatibility: *${percentage}%*`;
+              ? `ð *SPONGY LOVE METER*\n\n@${sender.split("@")[0]} + @${targets[0].split("@")[0]}\n\nCompatibility: *${percentage}%* ${percentage >= 75 ? "ð Perfect match!" : percentage >= 40 ? "ð There's potential!" : "ð SPONGY needs to investigate!"}`
+              : `ð *SPONGY LOVE METER*\n\nCompatibility: *${percentage}%*`;
 
             replyMentions = targets.length ? [sender, ...targets] : [];
             break;
@@ -1039,8 +1124,8 @@ async function connectWhatsApp(phone, requestCode = false) {
               await sendImage(
                 sock, jid, message, item.url,
                 command === "anime"
-                  ? "🍥 *SPONGY ANIME CORNER*"
-                  : "🌸 *WAIFU MODE ACTIVATED*"
+                  ? "ð¥ *SPONGY ANIME CORNER*"
+                  : "ð¸ *WAIFU MODE ACTIVATED*"
               );
             } catch (error) {
               console.error("Image provider error:", error.message);
@@ -1062,7 +1147,7 @@ async function connectWhatsApp(phone, requestCode = false) {
               expiresAt: Date.now() + 120000
             });
 
-            reply = `🧠 *SPONGY QUIZ*\n\n${quiz.q}\n\nYou have 2 minutes to answer!`;
+            reply = `ð§  *SPONGY QUIZ*\n\n${quiz.q}\n\nYou have 2 minutes to answer!`;
             break;
           }
 
@@ -1079,7 +1164,7 @@ async function connectWhatsApp(phone, requestCode = false) {
               expiresAt: Date.now() + 120000
             });
 
-            reply = `🧩 *SPONGY RIDDLE*\n\n${riddle.q}\n\nYou have 2 minutes!`;
+            reply = `ð§© *SPONGY RIDDLE*\n\n${riddle.q}\n\nYou have 2 minutes!`;
             break;
           }
 
@@ -1097,7 +1182,7 @@ async function connectWhatsApp(phone, requestCode = false) {
               expiresAt: Date.now() + 120000
             });
 
-            reply = "🎲 *GUESS THE NUMBER*\n\nI'm thinking of a number between 1 and 20. First correct answer wins!";
+            reply = "ð² *GUESS THE NUMBER*\n\nI'm thinking of a number between 1 and 20. First correct answer wins!";
             break;
           }
 
@@ -1111,7 +1196,7 @@ async function connectWhatsApp(phone, requestCode = false) {
             const xp = group.xp[normalizeJid(target)] || 0;
             const level = getLevel(xp);
 
-            reply = `🏆 *SPONGY MEMBER RANK*\n\nMember: @${target.split("@")[0]}\nXP: *${xp}*\nLevel: *${level}*`;
+            reply = `ð *SPONGY MEMBER RANK*\n\nMember: @${target.split("@")[0]}\nXP: *${xp}*\nLevel: *${level}*`;
             replyMentions = [target];
             break;
           }
@@ -1127,9 +1212,9 @@ async function connectWhatsApp(phone, requestCode = false) {
               .slice(0, 10);
 
             reply = ranking.length
-              ? "🏆 *SPONGY TOP MEMBERS*\n\n" +
+              ? "ð *SPONGY TOP MEMBERS*\n\n" +
                 ranking.map(([member, xp], index) =>
-                  `${index + 1}. @${member.split("@")[0]} — ${xp} XP (Level ${getLevel(xp)})`
+                  `${index + 1}. @${member.split("@")[0]} â ${xp} XP (Level ${getLevel(xp)})`
                 ).join("\n")
               : "Nobody has earned XP yet. Start chatting!";
 
@@ -1147,37 +1232,37 @@ async function connectWhatsApp(phone, requestCode = false) {
             const today = new Date().toISOString().slice(0, 10);
 
             if (group.daily[key] === today) {
-              reply = "⏳ You've already claimed today's reward. Come back tomorrow!";
+              reply = "â³ You've already claimed today's reward. Come back tomorrow!";
             } else {
               group.daily[key] = today;
               const reward = 25 + Math.floor(Math.random() * 26);
               addXP(group, sender, reward);
               await saveDB(phone);
 
-              reply = `🎁 Daily reward claimed!\n\nYou received *${reward} XP*.`;
+              reply = `ð Daily reward claimed!\n\nYou received *${reward} XP*.`;
             }
             break;
           }
 
           case "about":
             reply =
-              "╭━━━━━━━━━━━━━━━━━━━━━━╮\n" +
-              "       👑 *SPONGY V6.1* 👑\n" +
-              "╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n" +
+              "â­âââââââââââââââââââââââ®\n" +
+              "       ð *SPONGY V6.2* ð\n" +
+              "â°âââââââââââââââââââââââ¯\n\n" +
               "Multipurpose WhatsApp bot\n" +
-              "Entertainment • GIF reactions\n" +
-              "Group security • Moderation\n" +
-              "XP • Games • Group tools\n\n" +
-              "Created by 𝕷𝖔𝖗𝖉 𝕾𝖕𝖔𝖓𝖌𝖊𝕭𝖔𝖇";
+              "Entertainment â¢ GIF reactions\n" +
+              "Group security â¢ Moderation\n" +
+              "XP â¢ Games â¢ Group tools\n\n" +
+              "Created by ð·ððð ð¾ðððððð­ðð";
             break;
 
           case "owner":
-            reply = "👑 *SPONGY CREATOR*\n\n𝕷𝖔𝖗𝖉 𝕾𝖕𝖔𝖓𝖌𝖊𝕭𝖔𝖇";
+            reply = "ð *SPONGY CREATOR*\n\nð·ððð ð¾ðððððð­ðð";
             break;
 
           case "status":
             reply =
-              `👑 *SPONGY STATUS*\n\n` +
+              `ð *SPONGY STATUS*\n\n` +
               `Service: Online\n` +
               `Version: ${VERSION}\n` +
               `Uptime: ${Math.floor(process.uptime())} seconds\n` +
@@ -1186,10 +1271,10 @@ async function connectWhatsApp(phone, requestCode = false) {
 
           case "system":
             if (!isOwner(sender)) {
-              reply = "⛔ Owner only.";
+              reply = "â Owner only.";
             } else {
               reply =
-                `⚙️ *SPONGY SYSTEM*\n\n` +
+                `âï¸ *SPONGY SYSTEM*\n\n` +
                 `Version: ${VERSION}\n` +
                 `Node: ${process.version}\n` +
                 `Uptime: ${Math.floor(process.uptime())} seconds\n` +
@@ -1201,32 +1286,32 @@ async function connectWhatsApp(phone, requestCode = false) {
 
           case "maintenance":
             if (!isOwner(sender)) {
-              reply = "⛔ Owner only.";
+              reply = "â Owner only.";
             } else if (!["on", "off"].includes(args[0]?.toLowerCase())) {
               reply = "Usage: .maintenance on/off";
             } else {
               maintenanceMode = args[0].toLowerCase() === "on";
-              reply = `🔧 Maintenance mode is now ${maintenanceMode ? "ON" : "OFF"}.`;
+              reply = `ð§ Maintenance mode is now ${maintenanceMode ? "ON" : "OFF"}.`;
             }
             break;
 
           case "id":
-            reply = `💳 *CHAT ID*\n${jid}\n\n*YOUR ID*\n${sender}`;
+            reply = `ð³ *CHAT ID*\n${jid}\n\n*YOUR ID*\n${sender}`;
             break;
         }
 
         if (isGroup) {
           if (command === "settings") {
             reply = [
-              "⚙️ *SPONGY GROUP SETTINGS*",
-              `Anti-link: ${group.antilink ? "ON ✅" : "OFF ❌"}`,
-              `Anti-spam: ${group.antispam ? "ON ✅" : "OFF ❌"}`,
-              `Anti-bug: ${group.antibug ? "ON ✅" : "OFF ❌"}`,
-              `Anti-number-bug: ${group.antinumberbug ? "ON ✅" : "OFF ❌"}`,
-              `Anti-flood: ${group.antiflood ? "ON ✅" : "OFF ❌"}`,
-              `Anti-raid: ${group.antiraid ? "ON ✅" : "OFF ❌"}`,
-              `Anti-demote: ${group.antidemote ? "ON ✅" : "OFF ❌"}`,
-              `Welcome: ${group.welcome ? "ON ✅" : "OFF ❌"}`,
+              "âï¸ *SPONGY GROUP SETTINGS*",
+              `Anti-link: ${group.antilink ? "ON â" : "OFF â"}`,
+              `Anti-spam: ${group.antispam ? "ON â" : "OFF â"}`,
+              `Anti-bug: ${group.antibug ? "ON â" : "OFF â"}`,
+              `Anti-number-bug: ${group.antinumberbug ? "ON â" : "OFF â"}`,
+              `Anti-flood: ${group.antiflood ? "ON â" : "OFF â"}`,
+              `Anti-raid: ${group.antiraid ? "ON â" : "OFF â"}`,
+              `Anti-demote: ${group.antidemote ? "ON â" : "OFF â"}`,
+              `Welcome: ${group.welcome ? "ON â" : "OFF â"}`,
               "",
               `Rules: ${group.rules}`
             ].join("\n");
@@ -1239,60 +1324,60 @@ async function connectWhatsApp(phone, requestCode = false) {
 
           if (toggles.includes(command)) {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can change these settings.";
+              reply = "â Only group admins can change these settings.";
             } else if (!["on", "off"].includes(args[0]?.toLowerCase())) {
               reply = `Usage: .${command} on/off`;
             } else {
               group[command] = args[0].toLowerCase() === "on";
               await saveDB(phone);
-              reply = `✅ *${command}* is now ${group[command] ? "ON" : "OFF"}.`;
+              reply = `â *${command}* is now ${group[command] ? "ON" : "OFF"}.`;
             }
           }
 
           if (command === "antidemote") {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can change anti-demote.";
+              reply = "â Only group admins can change anti-demote.";
             } else if (args[0]?.toLowerCase() === "status") {
-              reply = `🛡️ Anti-demote: *${group.antidemote ? "ON" : "OFF"}*\nProtection period: 14 days after promotion.`;
+              reply = `ð¡ï¸ Anti-demote: *${group.antidemote ? "ON" : "OFF"}*\nProtection period: 14 days after promotion.`;
             } else if (!["on", "off"].includes(args[0]?.toLowerCase())) {
               reply = "Usage: .antidemote on/off/status";
             } else {
               group.antidemote = args[0].toLowerCase() === "on";
               await saveDB(phone);
-              reply = `🛡️ Anti-demote is now ${group.antidemote ? "ON" : "OFF"}.`;
+              reply = `ð¡ï¸ Anti-demote is now ${group.antidemote ? "ON" : "OFF"}.`;
             }
           }
 
           if (command === "setwelcome") {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can change the welcome message.";
+              reply = "â Only group admins can change the welcome message.";
             } else if (!args.length) {
               reply = "Usage: .setwelcome Welcome {name} to {group}";
             } else {
               group.welcomeText = args.join(" ");
               await saveDB(phone);
-              reply = "✅ Welcome message updated.";
+              reply = "â Welcome message updated.";
             }
           }
 
           if (command === "rules") {
-            reply = `📜 *GROUP RULES*\n\n${group.rules}`;
+            reply = `ð *GROUP RULES*\n\n${group.rules}`;
           }
 
           if (command === "setrules") {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can change the rules.";
+              reply = "â Only group admins can change the rules.";
             } else if (!args.length) {
               reply = "Usage: .setrules Write your group rules";
             } else {
               group.rules = args.join(" ");
               await saveDB(phone);
-              reply = "✅ Group rules updated.";
+              reply = "â Group rules updated.";
             }
           }
 
           if (command === "groupid") {
-            reply = `🆔 *GROUP ID*\n\n${jid}`;
+            reply = `ð *GROUP ID*\n\n${jid}`;
           }
 
           if (command === "groupinfo") {
@@ -1301,7 +1386,7 @@ async function connectWhatsApp(phone, requestCode = false) {
               const admins = metadata.participants.filter(p => p.admin).length;
 
               reply =
-                `📋 *GROUP INFORMATION*\n\n` +
+                `ð *GROUP INFORMATION*\n\n` +
                 `Name: ${metadata.subject || "Unknown"}\n` +
                 `Members: ${metadata.participants.length}\n` +
                 `Admins: ${admins}\n` +
@@ -1314,7 +1399,7 @@ async function connectWhatsApp(phone, requestCode = false) {
 
           if (command === "setname") {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can change the group name.";
+              reply = "â Only group admins can change the group name.";
             } else if (!args.length) {
               reply = "Usage: .setname New group name";
             } else if (!(await requireBotAdmin(sock, jid))) {
@@ -1323,7 +1408,7 @@ async function connectWhatsApp(phone, requestCode = false) {
               try {
                 await sock.groupUpdateSubject(jid, args.join(" "));
                 metadataCache.delete(jid);
-                reply = "✅ Group name updated.";
+                reply = "â Group name updated.";
               } catch {
                 reply = "Couldn't update the group name.";
               }
@@ -1332,7 +1417,7 @@ async function connectWhatsApp(phone, requestCode = false) {
 
           if (command === "setdesc") {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can change the description.";
+              reply = "â Only group admins can change the description.";
             } else if (!args.length) {
               reply = "Usage: .setdesc New group description";
             } else if (!(await requireBotAdmin(sock, jid))) {
@@ -1341,7 +1426,7 @@ async function connectWhatsApp(phone, requestCode = false) {
               try {
                 await sock.groupUpdateDescription(jid, args.join(" "));
                 metadataCache.delete(jid);
-                reply = "✅ Group description updated.";
+                reply = "â Group description updated.";
               } catch {
                 reply = "Couldn't update the group description.";
               }
@@ -1354,7 +1439,7 @@ async function connectWhatsApp(phone, requestCode = false) {
             if (sections.length < 3) {
               reply = "Usage: .poll Question | Option 1 | Option 2";
             } else if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can create polls.";
+              reply = "â Only group admins can create polls.";
             } else {
               try {
                 await sock.sendMessage(jid, {
@@ -1372,7 +1457,7 @@ async function connectWhatsApp(phone, requestCode = false) {
 
           if (command === "groupmute" || command === "groupunmute") {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can change group messaging permissions.";
+              reply = "â Only group admins can change group messaging permissions.";
             } else if (!(await requireBotAdmin(sock, jid))) {
               reply = "SPONGY must be a group admin.";
             } else {
@@ -1384,8 +1469,8 @@ async function connectWhatsApp(phone, requestCode = false) {
                 await saveDB(phone);
 
                 reply = command === "groupmute"
-                  ? "🔒 Group muted. Only admins can send messages."
-                  : "🔓 Group unmuted. Everyone can send messages.";
+                  ? "ð Group muted. Only admins can send messages."
+                  : "ð Group unmuted. Everyone can send messages.";
               } catch (error) {
                 reply = `Couldn't change group permissions: ${error.message}`;
               }
@@ -1399,7 +1484,7 @@ async function connectWhatsApp(phone, requestCode = false) {
               const mentions = admins.map(p => p.id);
 
               reply = admins.length
-                ? `👑 *GROUP ADMINS*\n\n${admins.map(p => `• @${p.id.split("@")[0]}`).join("\n")}`
+                ? `ð *GROUP ADMINS*\n\n${admins.map(p => `â¢ @${p.id.split("@")[0]}`).join("\n")}`
                 : "No admins found.";
 
               replyMentions = mentions;
@@ -1410,7 +1495,7 @@ async function connectWhatsApp(phone, requestCode = false) {
 
           if (command === "tagall") {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can use tagall.";
+              reply = "â Only group admins can use tagall.";
             } else {
               try {
                 const metadata = await getGroupMetadata(sock, jid, true);
@@ -1418,7 +1503,7 @@ async function connectWhatsApp(phone, requestCode = false) {
 
                 await sendReply(
                   sock, jid, message,
-                  `📢 *ATTENTION EVERYONE!*\n\n${participants.map(p => `@${p.split("@")[0]}`).join(" ")}`,
+                  `ð¢ *ATTENTION EVERYONE!*\n\n${participants.map(p => `@${p.split("@")[0]}`).join(" ")}`,
                   { mentions: participants }
                 );
               } catch {
@@ -1429,9 +1514,9 @@ async function connectWhatsApp(phone, requestCode = false) {
 
           if (["kick", "ban", "promote", "demote"].includes(command)) {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can use this command.";
+              reply = "â Only group admins can use this command.";
             } else if (!(await requireBotAdmin(sock, jid))) {
-              reply = "⚠️ SPONGY must be a group admin first.";
+              reply = "â ï¸ SPONGY must be a group admin first.";
             } else {
               const targets = getMentioned(message, args);
 
@@ -1453,10 +1538,10 @@ async function connectWhatsApp(phone, requestCode = false) {
                   }
 
                   reply = command === "ban"
-                    ? "✅ Member removed. WhatsApp group removal is not a permanent platform ban."
-                    : `✅ *${command.toUpperCase()}* completed.`;
+                    ? "â Member removed. WhatsApp group removal is not a permanent platform ban."
+                    : `â *${command.toUpperCase()}* completed.`;
                 } catch (error) {
-                  reply = `⚠️ Couldn't complete ${command}: ${error.message}`;
+                  reply = `â ï¸ Couldn't complete ${command}: ${error.message}`;
                 }
               }
             }
@@ -1464,7 +1549,7 @@ async function connectWhatsApp(phone, requestCode = false) {
 
           if (command === "del") {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can delete messages.";
+              reply = "â Only group admins can delete messages.";
             } else {
               const context = getContextInfo(message);
 
@@ -1486,7 +1571,7 @@ async function connectWhatsApp(phone, requestCode = false) {
                     }
                   });
                 } catch {
-                  reply = "⚠️ I couldn't delete that message. Check my admin permissions.";
+                  reply = "â ï¸ I couldn't delete that message. Check my admin permissions.";
                 }
               }
             }
@@ -1494,7 +1579,7 @@ async function connectWhatsApp(phone, requestCode = false) {
 
           if (command === "warn" || command === "resetwarns" || command === "clearwarns") {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can manage warnings.";
+              reply = "â Only group admins can manage warnings.";
             } else {
               const targets = getMentioned(message, args);
 
@@ -1507,11 +1592,20 @@ async function connectWhatsApp(phone, requestCode = false) {
                   group.warnings[key] = (group.warnings[key] || 0) + 1;
                   const count = group.warnings[key];
 
-                  reply = `⚠️ @${targets[0].split("@")[0]} has received a warning.\nWarnings: *${count}/3*`;
+                  if (count >= 3) {
+                    group.mutes[key] = {
+                      expiresAt: Date.now() + 60 * 60 * 1000,
+                      createdAt: Date.now(),
+                      reason: "3 group warnings"
+                    };
+                    reply = `ð @${targets[0].split("@")[0]} has received warning *${count}/3* and is now soft-muted for *60 minutes*.`;
+                  } else {
+                    reply = `â ï¸ @${targets[0].split("@")[0]} has received a warning.\nWarnings: *${count}/3*`;
+                  }
                   replyMentions = targets;
                 } else {
                   delete group.warnings[key];
-                  reply = "✅ Warnings cleared.";
+                  reply = "â Warnings cleared.";
                 }
 
                 await saveDB(phone);
@@ -1523,8 +1617,8 @@ async function connectWhatsApp(phone, requestCode = false) {
             const entries = Object.entries(group.warnings);
 
             reply = entries.length
-              ? "⚠️ *GROUP WARNING LIST*\n\n" +
-                entries.map(([member, count]) => `@${member.split("@")[0]} — ${count} warning(s)`).join("\n")
+              ? "â ï¸ *GROUP WARNING LIST*\n\n" +
+                entries.map(([member, count]) => `@${member.split("@")[0]} â ${count} warning(s)`).join("\n")
               : "There are no recorded warnings.";
 
             replyMentions = entries.map(([member]) => member);
@@ -1532,9 +1626,9 @@ async function connectWhatsApp(phone, requestCode = false) {
 
           if (["mute", "tempmute", "unmute", "muted"].includes(command)) {
             if (!(await requireAdmin(sock, jid, sender, message))) {
-              reply = "⛔ Only group admins can use mute commands.";
+              reply = "â Only group admins can use mute commands.";
             } else if (!(await requireBotAdmin(sock, jid))) {
-              reply = "⚠️ SPONGY must be a group admin to manage muted members.";
+              reply = "â ï¸ SPONGY must be a group admin to manage muted members.";
             } else if (command === "muted") {
               const now = Date.now();
               const entries = [];
@@ -1549,13 +1643,13 @@ async function connectWhatsApp(phone, requestCode = false) {
                   ? `until ${new Date(value.expiresAt).toLocaleString()}`
                   : "indefinitely";
 
-                entries.push(`• @${member.split("@")[0]} — ${expiry}`);
+                entries.push(`â¢ @${member.split("@")[0]} â ${expiry}`);
               }
 
               await saveDB(phone);
 
               reply = entries.length
-                ? `🔇 *MUTED MEMBERS*\n\n${entries.join("\n")}`
+                ? `ð *MUTED MEMBERS*\n\n${entries.join("\n")}`
                 : "There are no currently muted members.";
 
               replyMentions = Object.keys(group.mutes);
@@ -1569,11 +1663,11 @@ async function connectWhatsApp(phone, requestCode = false) {
                 const targetInfo = await isGroupAdmin(sock, jid, target, true);
 
                 if (targetInfo.admin) {
-                  reply = "⚠️ I won't mute a group admin.";
+                  reply = "â ï¸ I won't mute a group admin.";
                 } else if (command === "unmute") {
                   delete group.mutes[muteKey(target)];
                   await saveDB(phone);
-                  reply = `🔊 @${target.split("@")[0]} has been unmuted.`;
+                  reply = `ð @${target.split("@")[0]} has been unmuted.`;
                   replyMentions = [target];
                 } else {
                   let expiresAt = null;
@@ -1598,8 +1692,8 @@ async function connectWhatsApp(phone, requestCode = false) {
                     await saveDB(phone);
 
                     reply = command === "mute"
-                      ? `🔇 @${target.split("@")[0]} has been muted until an admin uses .unmute.`
-                      : `🔇 @${target.split("@")[0]} has been temporarily muted.`;
+                      ? `ð @${target.split("@")[0]} has been muted until an admin uses .unmute.`
+                      : `ð @${target.split("@")[0]} has been temporarily muted.`;
 
                     replyMentions = [target];
                   }
@@ -1610,13 +1704,18 @@ async function connectWhatsApp(phone, requestCode = false) {
         }
 
         if (reply) {
-          await sendReply(
-            sock,
-            jid,
-            message,
-            `👑 *SPONGY V6.1*\n\n${reply}`,
-            replyMentions.length ? { mentions: replyMentions } : {}
-          );
+          const finalReply = `ð *SPONGY V6.2*\n\n${reply}`;
+          if (["start", "help", "menu", "about"].includes(command)) {
+            await sendBanner(sock, jid, message, finalReply, replyMentions);
+          } else {
+            await sendReply(
+              sock,
+              jid,
+              message,
+              finalReply,
+              replyMentions.length ? { mentions: replyMentions } : {}
+            );
+          }
         }
 
       } catch (error) {
@@ -1675,7 +1774,7 @@ const server = http.createServer(async (request, response) => {
       service: "WhatsApp Bot",
       status: "online",
       version: VERSION,
-      message: "Welcome to SPONGY V6.1! 👑",
+      message: "Welcome to SPONGY V6.2! ð",
       endpoints: {
         homepage: "/",
         health: "/health",
