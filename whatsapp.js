@@ -13,19 +13,24 @@ import { spawn } from "node:child_process";
 
 const PORT = Number(process.env.PORT || 8080);
 const API_KEY = process.env.SPONGY_PAIR_API_KEY || "";
+const OWNER_ID = process.env.SPONGY_OWNER_ID || "";
 const SESSION_DIR = process.env.SPONGY_SESSIONS_DIR || "./sessions";
 const PREFIX = ".";
-const VERSION = "6.0.0";
+const VERSION = "6.1.0";
 
 const sessions = new Map();
-const settings = new Map();
-const warnings = new Map();
-const spamHistory = new Map();
+const databases = new Map();
 const recentMessages = new Map();
+const spamHistory = new Map();
+const floodHistory = new Map();
+const raidHistory = new Map();
+const gameSessions = new Map();
 const metadataCache = new Map();
-const mutedMembers = new Map();
+const endpointCache = { categories: null, time: 0 };
 
 const logger = pino({ level: "silent" });
+
+let maintenanceMode = false;
 
 const jokes = [
   "Why did the computer go to the doctor? It had a virus! 😂",
@@ -78,18 +83,34 @@ const answers = [
   "I wouldn't count on it."
 ];
 
+const riddles = [
+  { q: "What has keys but cannot open locks?", a: "piano" },
+  { q: "What gets wetter as it dries?", a: "towel" },
+  { q: "What has a neck but no head?", a: "bottle" },
+  { q: "What has hands but cannot clap?", a: "clock" },
+  { q: "What has many teeth but cannot bite?", a: "comb" }
+];
+
+const quizzes = [
+  { q: "What is the capital of France?", a: "paris" },
+  { q: "How many sides does a hexagon have?", a: "6" },
+  { q: "Which planet is known as the Red Planet?", a: "mars" },
+  { q: "What is 12 × 8?", a: "96" },
+  { q: "Which ocean is the largest?", a: "pacific" }
+];
+
 const reactions = {
-  hug: { api: "hug", caption: "🫂 A big virtual hug!" },
-  slap: { api: "slap", caption: "👋 A playful slap! 😂" },
-  kiss: { api: "kiss", caption: "💋 Sending a kiss!" },
-  pat: { api: "pat", caption: "🤚 A gentle head pat!" },
-  cuddle: { api: "cuddle", caption: "🥰 Cuddle time!" },
-  dance: { api: "dance", caption: "💃 SPONGY is dancing!" },
-  cry: { api: "cry", caption: "😭 Someone needs a hug." },
-  happy: { api: "happy", caption: "✨ Happiness overload!" },
-  bite: { api: "bite", caption: "😈 A playful bite!" },
-  wink: { api: "wink", caption: "😉 SPONGY winked at you!" },
-  bonk: { api: "bonk", caption: "🔨 BONK! 😂" }
+  hug: { category: "hug", caption: "🫂 A big virtual hug!" },
+  slap: { category: "slap", caption: "👋 A playful slap! 😂" },
+  kiss: { category: "kiss", caption: "💋 Sending a kiss!" },
+  pat: { category: "pat", caption: "🤚 A gentle head pat!" },
+  cuddle: { category: "cuddle", caption: "🥰 Cuddle time!" },
+  dance: { category: "dance", caption: "💃 SPONGY is dancing!" },
+  cry: { category: "cry", caption: "😭 Someone needs a hug." },
+  happy: { category: "happy", caption: "✨ Happiness overload!" },
+  bite: { category: "bite", caption: "😈 A playful bite!" },
+  wink: { category: "wink", caption: "😉 SPONGY winked at you!" },
+  bonk: { category: "bonk", caption: "🔨 BONK! 😂" }
 };
 
 function pick(items) {
@@ -117,61 +138,85 @@ function sameJid(a, b) {
   return jidVariants(a).some(x => jidVariants(b).includes(x));
 }
 
-function getSettings(phone) {
-  if (!settings.has(phone)) {
-    settings.set(phone, {
-      antilink: false,
-      antispam: false,
-      welcome: false,
-      welcomeText: "Welcome {name} to {group}! 👑",
-      rules: "Respect everyone. No spam or unwanted links."
+function isOwner(sender) {
+  if (!OWNER_ID) return false;
+  const owner = OWNER_ID.includes("@")
+    ? OWNER_ID
+    : `${OWNER_ID.replace(/\D/g, "")}@s.whatsapp.net`;
+  return sameJid(sender, owner);
+}
+
+function defaultGroup() {
+  return {
+    antilink: false,
+    antispam: false,
+    welcome: false,
+    antibug: false,
+    antinumberbug: false,
+    antiflood: false,
+    antiraid: false,
+    antidemote: false,
+    welcomeText: "Welcome {name} to {group}! 👑",
+    rules: "Respect everyone. No spam or unwanted links.",
+    warnings: {},
+    mutes: {},
+    xp: {},
+    daily: {},
+    protectedAdmins: {},
+    raidLock: false
+  };
+}
+
+function getDB(phone) {
+  if (!databases.has(phone)) {
+    databases.set(phone, {
+      groups: {},
+      blocked: [],
+      lastSaved: 0
     });
   }
-  return settings.get(phone);
+  return databases.get(phone);
 }
 
-async function saveSettings(phone) {
-  const file = path.join(SESSION_DIR, phone, "spongy-settings.json");
+function getGroupData(phone, jid) {
+  const db = getDB(phone);
+  if (!db.groups[jid]) db.groups[jid] = defaultGroup();
+
+  const defaults = defaultGroup();
+  db.groups[jid] = { ...defaults, ...db.groups[jid] };
+
+  for (const key of [
+    "warnings", "mutes", "xp", "daily", "protectedAdmins"
+  ]) {
+    if (!db.groups[jid][key]) db.groups[jid][key] = {};
+  }
+
+  return db.groups[jid];
+}
+
+function dbFile(phone) {
+  return path.join(SESSION_DIR, phone, "spongy-data.json");
+}
+
+async function saveDB(phone) {
+  const file = dbFile(phone);
+  const db = getDB(phone);
   await fs.mkdir(path.dirname(file), { recursive: true });
-  await fs.writeFile(file, JSON.stringify(getSettings(phone), null, 2));
+  await fs.writeFile(file, JSON.stringify(db, null, 2));
+  db.lastSaved = Date.now();
 }
 
-async function loadSettings(phone) {
+async function loadDB(phone) {
   try {
-    const file = path.join(SESSION_DIR, phone, "spongy-settings.json");
-    const data = JSON.parse(await fs.readFile(file, "utf8"));
-    settings.set(phone, { ...getSettings(phone), ...data });
+    const data = JSON.parse(await fs.readFile(dbFile(phone), "utf8"));
+    databases.set(phone, {
+      groups: data.groups || {},
+      blocked: data.blocked || [],
+      lastSaved: Date.now()
+    });
   } catch {
-    getSettings(phone);
+    getDB(phone);
   }
-}
-
-function muteFile(phone) {
-  return path.join(SESSION_DIR, phone, "spongy-mutes.json");
-}
-
-async function loadMutes(phone) {
-  try {
-    const data = JSON.parse(await fs.readFile(muteFile(phone), "utf8"));
-    for (const [key, value] of Object.entries(data)) {
-      mutedMembers.set(`${phone}:${key}`, value);
-    }
-  } catch {
-    // A new session has no mute records yet.
-  }
-}
-
-async function saveMutes(phone) {
-  const records = {};
-
-  for (const [key, value] of mutedMembers.entries()) {
-    if (key.startsWith(`${phone}:`)) {
-      records[key.slice(phone.length + 1)] = value;
-    }
-  }
-
-  await fs.mkdir(path.dirname(muteFile(phone)), { recursive: true });
-  await fs.writeFile(muteFile(phone), JSON.stringify(records, null, 2));
 }
 
 function sendJson(response, status, data) {
@@ -251,6 +296,170 @@ function getMentioned(message, args = []) {
     .map(value => `${value}@s.whatsapp.net`);
 }
 
+async function sendReply(sock, jid, message, text, extra = {}) {
+  return sock.sendMessage(jid, { text, ...extra }, { quoted: message });
+}
+
+async function fetchJson(url, timeout = 12000) {
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(timeout),
+    headers: {
+      "User-Agent": "SPONGY-WhatsApp-Bot/6.1",
+      Accept: "application/json"
+    }
+  });
+
+  if (!response.ok) {
+    throw new Error(`Service returned ${response.status}`);
+  }
+
+  return response.json();
+}
+
+async function downloadMedia(url) {
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(20000),
+    headers: { "User-Agent": "SPONGY-WhatsApp-Bot/6.1" }
+  });
+
+  if (!response.ok) throw new Error("Could not download media.");
+
+  const buffer = Buffer.from(await response.arrayBuffer());
+
+  if (!buffer.length || buffer.length > 25 * 1024 * 1024) {
+    throw new Error("Media is empty or too large.");
+  }
+
+  return buffer;
+}
+
+async function sendImage(sock, jid, message, url, caption) {
+  const buffer = await downloadMedia(url);
+
+  return sock.sendMessage(
+    jid,
+    { image: buffer, caption },
+    { quoted: message }
+  );
+}
+
+function convertGifToMp4(gifBuffer) {
+  return new Promise((resolve, reject) => {
+    const ffmpeg = spawn("ffmpeg", [
+      "-hide_banner",
+      "-loglevel", "error",
+      "-i", "pipe:0",
+      "-an",
+      "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+      "-c:v", "libx264",
+      "-pix_fmt", "yuv420p",
+      "-movflags", "frag_keyframe+empty_moov",
+      "-f", "mp4",
+      "pipe:1"
+    ]);
+
+    const output = [];
+    let errorOutput = "";
+    let finished = false;
+
+    const timeout = setTimeout(() => {
+      if (!finished) {
+        finished = true;
+        ffmpeg.kill("SIGKILL");
+        reject(new Error("GIF conversion timed out."));
+      }
+    }, 25000);
+
+    ffmpeg.stdout.on("data", chunk => output.push(chunk));
+    ffmpeg.stderr.on("data", chunk => {
+      errorOutput += chunk.toString();
+    });
+
+    ffmpeg.on("error", error => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      reject(error);
+    });
+
+    ffmpeg.on("close", code => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+
+      if (code !== 0 || !output.length) {
+        reject(new Error(errorOutput || "GIF conversion failed."));
+        return;
+      }
+
+      resolve(Buffer.concat(output));
+    });
+
+    ffmpeg.stdin.on("error", () => {});
+    ffmpeg.stdin.end(gifBuffer);
+  });
+}
+
+async function getNekosCategories() {
+  if (
+    endpointCache.categories &&
+    Date.now() - endpointCache.time < 3600000
+  ) {
+    return endpointCache.categories;
+  }
+
+  const data = await fetchJson("https://nekos.best/api/v2/endpoints");
+  endpointCache.categories = data;
+  endpointCache.time = Date.now();
+
+  return data;
+}
+
+async function getNekosMedia(category) {
+  const categories = await getNekosCategories();
+
+  if (!Object.hasOwn(categories, category)) {
+    throw new Error(`The GIF category ${category} is unavailable.`);
+  }
+
+  const data = await fetchJson(
+    `https://nekos.best/api/v2/${encodeURIComponent(category)}`
+  );
+
+  const item = data.results?.[0];
+
+  if (!item?.url) throw new Error("No media was returned.");
+
+  return item;
+}
+
+async function sendReaction(sock, jid, message, command, targets) {
+  const reaction = reactions[command];
+  if (!reaction) throw new Error("Unknown reaction.");
+
+  const item = await getNekosMedia(reaction.category);
+  const gif = await downloadMedia(item.url);
+  const mp4 = await convertGifToMp4(gif);
+
+  let caption = `👑 *SPONGY V6.1*\n${reaction.caption}`;
+
+  if (targets.length) {
+    caption += `\n\nFor: @${targets[0].split("@")[0]}`;
+  }
+
+  return sock.sendMessage(
+    jid,
+    {
+      video: mp4,
+      mimetype: "video/mp4",
+      gifPlayback: true,
+      caption,
+      ...(targets.length ? { mentions: targets } : {})
+    },
+    { quoted: message }
+  );
+}
+
 async function getGroupMetadata(sock, jid, fresh = false) {
   const cached = metadataCache.get(jid);
 
@@ -290,182 +499,13 @@ async function isGroupAdmin(sock, jid, sender, fresh = false) {
   }
 }
 
-async function sendReply(sock, jid, message, text, extra = {}) {
-  return sock.sendMessage(jid, { text, ...extra }, { quoted: message });
+async function requireAdmin(sock, jid, sender, message) {
+  if (message.key.fromMe || isOwner(sender)) return true;
+  return (await isGroupAdmin(sock, jid, sender, true)).admin;
 }
 
-async function fetchJson(url) {
-  const response = await fetch(url, {
-    signal: AbortSignal.timeout(12000),
-    headers: { "User-Agent": "SPONGY-WhatsApp-Bot/6.0" }
-  });
-
-  if (!response.ok) {
-    throw new Error(`Service returned ${response.status}`);
-  }
-
-  return response.json();
-}
-
-async function sendImage(sock, jid, message, url, caption) {
-  return sock.sendMessage(
-    jid,
-    { image: { url }, caption },
-    { quoted: message }
-  );
-}
-
-async function downloadMedia(url) {
-  const response = await fetch(url, {
-    signal: AbortSignal.timeout(15000),
-    headers: { "User-Agent": "SPONGY-WhatsApp-Bot/6.0" }
-  });
-
-  if (!response.ok) throw new Error("Could not download reaction media.");
-
-  const buffer = Buffer.from(await response.arrayBuffer());
-
-  if (!buffer.length || buffer.length > 25 * 1024 * 1024) {
-    throw new Error("Reaction media is empty or too large.");
-  }
-
-  return buffer;
-}
-
-function convertGifToMp4(gifBuffer) {
-  return new Promise((resolve, reject) => {
-    const ffmpeg = spawn("ffmpeg", [
-      "-hide_banner",
-      "-loglevel", "error",
-      "-i", "pipe:0",
-      "-an",
-      "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-      "-c:v", "libx264",
-      "-pix_fmt", "yuv420p",
-      "-movflags", "frag_keyframe+empty_moov",
-      "-f", "mp4",
-      "pipe:1"
-    ]);
-
-    const output = [];
-    let errorOutput = "";
-    let finished = false;
-
-    const timeout = setTimeout(() => {
-      if (!finished) {
-        ffmpeg.kill("SIGKILL");
-        reject(new Error("GIF conversion timed out."));
-      }
-    }, 25000);
-
-    ffmpeg.stdout.on("data", chunk => output.push(chunk));
-    ffmpeg.stderr.on("data", chunk => {
-      errorOutput += chunk.toString();
-    });
-
-    ffmpeg.on("error", error => {
-      clearTimeout(timeout);
-      finished = true;
-      reject(error);
-    });
-
-    ffmpeg.on("close", code => {
-      clearTimeout(timeout);
-      finished = true;
-
-      if (code !== 0 || !output.length) {
-        reject(new Error(errorOutput || "GIF conversion failed."));
-        return;
-      }
-
-      resolve(Buffer.concat(output));
-    });
-
-    ffmpeg.stdin.on("error", () => {});
-    ffmpeg.stdin.end(gifBuffer);
-  });
-}
-
-async function sendReaction(sock, jid, message, command, target) {
-  const reaction = reactions[command];
-  if (!reaction) throw new Error("Unknown reaction.");
-
-  const data = await fetchJson(
-    `https://api.waifu.pics/sfw/${reaction.api}`
-  );
-
-  if (!data.url) throw new Error("No reaction GIF was returned.");
-
-  const gif = await downloadMedia(data.url);
-  const mp4 = await convertGifToMp4(gif);
-
-  let caption = `👑 *SPONGY V6*\n${reaction.caption}`;
-
-  if (target?.length) {
-    caption += `\n\nFor: @${target[0].split("@")[0]}`;
-  }
-
-  return sock.sendMessage(
-    jid,
-    {
-      video: mp4,
-      mimetype: "video/mp4",
-      gifPlayback: true,
-      caption,
-      ...(target?.length ? { mentions: target } : {})
-    },
-    { quoted: message }
-  );
-}
-
-function commandHelp() {
-  return [
-    "╭━━━━━━━━━━━━━━━━━━━━━━╮",
-    "       👑 *SPONGY V6* 👑",
-    "   Your WhatsApp companion",
-    "╰━━━━━━━━━━━━━━━━━━━━━━╯",
-    "",
-    "🎮 *ENTERTAINMENT*",
-    "`.joke` · `.meme` · `.quote`",
-    "`.fact` · `.truth` · `.dare`",
-    "`.8ball question` · `.ship`",
-    "",
-    "💞 *GIF REACTIONS*",
-    "`.hug` · `.slap` · `.kiss`",
-    "`.pat` · `.cuddle` · `.dance`",
-    "`.cry` · `.happy` · `.bite`",
-    "`.wink` · `.bonk`",
-    "",
-    "🌸 *ANIME & IMAGES*",
-    "`.anime` · `.waifu`",
-    "",
-    "🛡️ *GROUP ADMIN*",
-    "`.kick @user` · `.ban @user`",
-    "`.promote @user` · `.demote @user`",
-    "`.admins` · `.tagall` · `.del`",
-    "`.warn @user` · `.resetwarns @user`",
-    "",
-    "🔇 *MUTE SYSTEM*",
-    "`.mute @user`",
-    "`.tempmute @user 10m`",
-    "`.tempmute @user 1h`",
-    "`.unmute @user` · `.muted`",
-    "",
-    "⚙️ *GROUP SETTINGS*",
-    "`.antilink on/off` · `.antispam on/off`",
-    "`.welcome on/off` · `.setwelcome message`",
-    "`.rules` · `.setrules your rules`",
-    "`.settings`",
-    "",
-    "👑 *SPONGY*",
-    "`.start` · `.help` · `.menu`",
-    "`.ping` · `.status` · `.about`",
-    "`.owner` · `.id`",
-    "",
-    "💡 Reply to a member's message or mention them when using group actions.",
-    "",
-    "Created by 𝕷𝖔𝖗𝖉 𝕾𝖕𝖔𝖓𝖌𝖊𝕭𝖔𝖇"
-  ].join("\n");
+async function requireBotAdmin(sock, jid) {
+  return (await isGroupAdmin(sock, jid, sock.user?.id, true)).admin;
 }
 
 function parseDuration(value) {
@@ -486,21 +526,105 @@ function parseDuration(value) {
 
   const duration = amount * multiplier;
 
-  if (duration > 30 * 86400000) return null;
-
-  return duration;
+  return duration <= 30 * 86400000 ? duration : null;
 }
 
-function muteKey(phone, group, member) {
-  return `${phone}:${group}:${normalizeJid(member)}`;
+function muteKey(member) {
+  return normalizeJid(member);
+}
+
+function isSuspiciousMessage(message, text, config) {
+  if (!config.antibug && !config.antinumberbug) return false;
+
+  if (config.antibug) {
+    if (text.length > 8000) return true;
+
+    const controlChars = (text.match(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g) || []).length;
+    if (controlChars > 10) return true;
+
+    if (/(.)\1{500,}/u.test(text)) return true;
+  }
+
+  if (config.antinumberbug) {
+    const digits = (text.match(/\d/g) || []).length;
+    if (digits > 1000) return true;
+
+    if (/\d{300,}/.test(text)) return true;
+  }
+
+  return false;
+}
+
+function getLevel(xp) {
+  return Math.floor(Math.sqrt(Math.max(0, xp) / 100)) + 1;
+}
+
+function addXP(group, member, amount = 5) {
+  const key = normalizeJid(member);
+  group.xp[key] = (group.xp[key] || 0) + amount;
+  return group.xp[key];
+}
+
+function commandHelp() {
+  return [
+    "╭━━━━━━━━━━━━━━━━━━━━━━╮",
+    "       👑 *SPONGY V6.1* 👑",
+    "   Your WhatsApp companion",
+    "╰━━━━━━━━━━━━━━━━━━━━━━╯",
+    "",
+    "🎮 *ENTERTAINMENT*",
+    "`.joke` · `.meme` · `.quote`",
+    "`.fact` · `.truth` · `.dare`",
+    "`.8ball question` · `.ship`",
+    "`.quiz` · `.riddle` · `.guessnumber`",
+    "",
+    "💞 *GIF REACTIONS*",
+    "`.hug` · `.slap` · `.kiss`",
+    "`.pat` · `.cuddle` · `.dance`",
+    "`.cry` · `.happy` · `.bite`",
+    "`.wink` · `.bonk`",
+    "",
+    "🌸 *ANIME & IMAGES*",
+    "`.anime` · `.waifu`",
+    "",
+    "🛡️ *GROUP ADMIN*",
+    "`.kick` · `.ban` · `.promote` · `.demote`",
+    "`.admins` · `.tagall` · `.tagadmins`",
+    "`.del` · `.warn` · `.warnlist`",
+    "`.resetwarns` · `.clearwarns`",
+    "`.groupmute` · `.groupunmute`",
+    "`.groupid` · `.groupinfo`",
+    "`.setname` · `.setdesc` · `.poll`",
+    "",
+    "🔇 *MUTE SYSTEM*",
+    "`.mute` · `.tempmute` · `.unmute` · `.muted`",
+    "",
+    "🔐 *GROUP SECURITY*",
+    "`.antilink on/off` · `.antispam on/off`",
+    "`.antibug on/off` · `.antinumberbug on/off`",
+    "`.antiflood on/off` · `.antiraid on/off`",
+    "`.antidemote on/off/status`",
+    "`.welcome on/off` · `.setwelcome`",
+    "`.rules` · `.setrules` · `.settings`",
+    "",
+    "🏆 *LEVELS & REWARDS*",
+    "`.rank` · `.top` · `.daily`",
+    "",
+    "👑 *SPONGY*",
+    "`.start` · `.help` · `.menu`",
+    "`.ping` · `.status` · `.about`",
+    "`.owner` · `.id` · `.system`",
+    "`.maintenance on/off`",
+    "",
+    "Created by 𝕷𝖔𝖗𝖉 𝕾𝖕𝖔𝖓𝖌𝖊𝕭𝖔𝖇"
+  ].join("\n");
 }
 
 async function connectWhatsApp(phone, requestCode = false) {
   const folder = path.join(SESSION_DIR, phone);
 
   await fs.mkdir(folder, { recursive: true });
-  await loadSettings(phone);
-  await loadMutes(phone);
+  await loadDB(phone);
 
   const { state, saveCreds } = await useMultiFileAuthState(folder);
 
@@ -519,7 +643,7 @@ async function connectWhatsApp(phone, requestCode = false) {
     const { connection, lastDisconnect } = update;
 
     if (connection === "open") {
-      console.log(`SPONGY V6 connected: ${phone}`);
+      console.log(`SPONGY V${VERSION} connected: ${phone}`);
     }
 
     if (connection === "close") {
@@ -542,25 +666,96 @@ async function connectWhatsApp(phone, requestCode = false) {
 
   sock.ev.on("group-participants.update", async update => {
     try {
-      const config = getSettings(phone);
-      if (!config.welcome || update.action !== "add") return;
+      metadataCache.delete(update.id);
 
-      const metadata = await getGroupMetadata(sock, update.id, true);
+      const group = getGroupData(phone, update.id);
 
-      for (const participant of update.participants) {
-        const number = participant.split("@")[0];
+      if (update.action === "promote") {
+        for (const participant of update.participants) {
+          group.protectedAdmins[normalizeJid(participant)] = Date.now();
+        }
+        await saveDB(phone);
+      }
 
-        const welcome = config.welcomeText
-          .replaceAll("{name}", `@${number}`)
-          .replaceAll("{group}", metadata.subject || "the group");
+      if (update.action === "demote" && group.antidemote) {
+        for (const participant of update.participants) {
+          const key = normalizeJid(participant);
+          const promotedAt = group.protectedAdmins[key];
 
-        await sock.sendMessage(update.id, {
-          text: `╭━━━ 👑 *SPONGY V6* 👑 ━━━╮\n\n👋 ${welcome}\n\nWelcome to the family! 🌊\n╰━━━━━━━━━━━━━━━━━━━━━━╯`,
-          mentions: [participant]
-        });
+          if (!promotedAt) continue;
+
+          const protectedFor = 14 * 86400000;
+
+          if (Date.now() - promotedAt <= protectedFor) {
+            if (await requireBotAdmin(sock, update.id)) {
+              try {
+                await sock.groupParticipantsUpdate(
+                  update.id,
+                  [participant],
+                  "promote"
+                );
+
+                await sock.sendMessage(update.id, {
+                  text: `🛡️ @${participant.split("@")[0]} is protected by SPONGY's 14-day admin protection.`,
+                  mentions: [participant]
+                });
+              } catch (error) {
+                console.error("Anti-demote restore error:", error.message);
+              }
+            }
+          } else {
+            delete group.protectedAdmins[key];
+          }
+        }
+
+        await saveDB(phone);
+      }
+
+      if (update.action === "add") {
+        const recent = raidHistory.get(update.id) || [];
+        const now = Date.now();
+        const joins = [
+          ...recent.filter(time => now - time < 10000),
+          ...update.participants.map(() => now)
+        ];
+
+        raidHistory.set(update.id, joins);
+
+        if (group.antiraid && joins.length >= 5) {
+          if (await requireBotAdmin(sock, update.id)) {
+            try {
+              await sock.groupSettingUpdate(update.id, "announcement");
+              group.raidLock = true;
+              await saveDB(phone);
+
+              await sock.sendMessage(update.id, {
+                text: "🚨 *SPONGY ANTI-RAID*\n\nA sudden wave of joins was detected. The group has temporarily been restricted to admins. An admin can use `.groupunmute` to reopen it."
+              });
+            } catch (error) {
+              console.error("Anti-raid error:", error.message);
+            }
+          }
+        }
+
+        if (group.welcome) {
+          const metadata = await getGroupMetadata(sock, update.id, true);
+
+          for (const participant of update.participants) {
+            const number = participant.split("@")[0];
+
+            const welcome = group.welcomeText
+              .replaceAll("{name}", `@${number}`)
+              .replaceAll("{group}", metadata.subject || "the group");
+
+            await sock.sendMessage(update.id, {
+              text: `╭━━━ 👑 *SPONGY V6.1* 👑 ━━━╮\n\n👋 ${welcome}\n\nWelcome to the family! 🌊\n╰━━━━━━━━━━━━━━━━━━━━━━╯`,
+              mentions: [participant]
+            });
+          }
+        }
       }
     } catch (error) {
-      console.error("Welcome error:", error.message);
+      console.error("Participant update error:", error.message);
     }
   });
 
@@ -593,60 +788,60 @@ async function connectWhatsApp(phone, requestCode = false) {
         if (messageId) {
           recentMessages.set(messageId, Date.now());
 
-          if (recentMessages.size > 1500) {
+          if (recentMessages.size > 2000) {
             const oldest = recentMessages.keys().next().value;
             recentMessages.delete(oldest);
           }
         }
 
         const sender = getSender(message, sock);
-        const config = getSettings(phone);
+        const group = isGroup ? getGroupData(phone, jid) : null;
+        const db = getDB(phone);
+
+        if (db.blocked.includes(normalizeJid(sender))) continue;
+
+        if (maintenanceMode && !isOwner(sender)) {
+          if (text.startsWith(PREFIX)) {
+            await sendReply(
+              sock, jid, message,
+              "🔧 SPONGY is currently in maintenance mode. Please try again later."
+            );
+          }
+          continue;
+        }
 
         if (isGroup && !message.key.fromMe) {
-          // Soft-mute: delete messages from muted members.
-          const key = muteKey(phone, jid, sender);
-          const mute = mutedMembers.get(key);
-
-          if (mute) {
-            if (mute.expiresAt && Date.now() >= mute.expiresAt) {
-              mutedMembers.delete(key);
-              await saveMutes(phone);
-            } else {
-              const { admin: senderAdmin } =
-                await isGroupAdmin(sock, jid, sender);
-
-              if (!senderAdmin) {
-                const { admin: botAdmin } =
-                  await isGroupAdmin(sock, jid, sock.user?.id);
-
-                if (botAdmin) {
-                  await sock.sendMessage(jid, { delete: message.key });
-                }
-                continue;
-              }
+          if (isSuspiciousMessage(message, text, group)) {
+            if (await requireBotAdmin(sock, jid)) {
+              await sock.sendMessage(jid, { delete: message.key });
             }
+
+            await sendReply(
+              sock, jid, message,
+              "🛡️ SPONGY detected a suspicious message format. Please avoid sending unusually large or malformed text."
+            );
+            continue;
           }
 
-          const hasLink =
-            /(https?:\/\/|www\.|chat\.whatsapp\.com\/)/i.test(text);
+          if (group.antiflood) {
+            const key = `${jid}:${normalizeJid(sender)}`;
+            const now = Date.now();
+            const history = (floodHistory.get(key) || [])
+              .filter(time => now - time < 5000);
 
-          if (config.antilink && hasLink) {
-            const { admin: senderAdmin } =
-              await isGroupAdmin(sock, jid, sender);
+            history.push(now);
+            floodHistory.set(key, history);
 
-            if (!senderAdmin) {
-              const { admin: botAdmin } =
-                await isGroupAdmin(sock, jid, sock.user?.id);
-
-              if (botAdmin) {
+            if (history.length >= 6) {
+              if (await requireBotAdmin(sock, jid)) {
                 await sock.sendMessage(jid, { delete: message.key });
               }
               continue;
             }
           }
 
-          if (config.antispam && text) {
-            const key = `${jid}:${sender}`;
+          if (group.antispam && text) {
+            const key = `${jid}:${normalizeJid(sender)}`;
             const now = Date.now();
             const previous = spamHistory.get(key);
 
@@ -655,10 +850,7 @@ async function connectWhatsApp(phone, requestCode = false) {
               now - previous.time < 5000 &&
               previous.text === text
             ) {
-              const { admin: botAdmin } =
-                await isGroupAdmin(sock, jid, sock.user?.id);
-
-              if (botAdmin) {
+              if (await requireBotAdmin(sock, jid)) {
                 await sock.sendMessage(jid, { delete: message.key });
               }
               continue;
@@ -666,9 +858,92 @@ async function connectWhatsApp(phone, requestCode = false) {
 
             spamHistory.set(key, { text, time: now });
           }
+
+          const hasLink =
+            /(https?:\/\/|www\.|chat\.whatsapp\.com\/)/i.test(text);
+
+          if (group.antilink && hasLink) {
+            const { admin } = await isGroupAdmin(sock, jid, sender);
+
+            if (!admin) {
+              if (await requireBotAdmin(sock, jid)) {
+                await sock.sendMessage(jid, { delete: message.key });
+              }
+              continue;
+            }
+          }
+
+          // Individual soft mute.
+          const memberKey = muteKey(sender);
+          const mute = group.mutes[memberKey];
+
+          if (mute) {
+            if (mute.expiresAt && Date.now() >= mute.expiresAt) {
+              delete group.mutes[memberKey];
+              await saveDB(phone);
+            } else {
+              const { admin } = await isGroupAdmin(sock, jid, sender);
+
+              if (!admin) {
+                if (await requireBotAdmin(sock, jid)) {
+                  await sock.sendMessage(jid, { delete: message.key });
+                }
+                continue;
+              }
+            }
+          }
+
+          // Award XP for normal group participation.
+          if (text && !text.startsWith(PREFIX)) {
+            const key = normalizeJid(sender);
+            const now = Date.now();
+            const last = group.lastXP?.[key] || 0;
+
+            if (now - last > 60000) {
+              addXP(group, sender, 5);
+              group.lastXP ||= {};
+              group.lastXP[key] = now;
+              await saveDB(phone);
+            }
+          }
         }
 
-        if (!text.startsWith(PREFIX)) continue;
+        if (!text.startsWith(PREFIX)) {
+          // Answer simple active games.
+          if (isGroup && group) {
+            const game = gameSessions.get(jid);
+
+            if (game && game.expiresAt > Date.now()) {
+              const answer = text.toLowerCase().trim();
+
+              if (game.type === "guessnumber") {
+                const guess = Number(answer);
+
+                if (guess === game.answer) {
+                  gameSessions.delete(jid);
+                  await sendReply(
+                    sock, jid, message,
+                    `🎉 Correct! @${sender.split("@")[0]} guessed the number and won 20 points!`,
+                    { mentions: [sender] }
+                  );
+                  addXP(group, sender, 20);
+                  await saveDB(phone);
+                }
+              } else if (answer === game.answer) {
+                gameSessions.delete(jid);
+                await sendReply(
+                  sock, jid, message,
+                  `🎉 Correct answer, @${sender.split("@")[0]}!`,
+                  { mentions: [sender] }
+                );
+                addXP(group, sender, 15);
+                await saveDB(phone);
+              }
+            }
+          }
+
+          continue;
+        }
 
         const parts = text.slice(PREFIX.length).trim().split(/\s+/);
         const command = (parts.shift() || "").toLowerCase();
@@ -685,7 +960,7 @@ async function connectWhatsApp(phone, requestCode = false) {
             await sendReaction(sock, jid, message, command, targets);
           } catch (error) {
             console.error("Reaction error:", error.message);
-            reply = "⚠️ I couldn't load that reaction right now. Please try again.";
+            reply = "⚠️ I couldn't load that reaction right now. The GIF provider may be temporarily unavailable.";
           }
         }
 
@@ -707,20 +982,16 @@ async function connectWhatsApp(phone, requestCode = false) {
           case "meme": {
             try {
               const data = await fetchJson("https://meme-api.com/gimme");
-
               if (data.url) {
                 await sendImage(
-                  sock,
-                  jid,
-                  message,
-                  data.url,
+                  sock, jid, message, data.url,
                   `😂 *${data.title || "SPONGY MEME"}*\n\nSource: ${data.subreddit || "Meme"}`
                 );
               } else {
-                reply = "Couldn't find a meme right now. Try again!";
+                reply = "Couldn't find a meme right now.";
               }
             } catch {
-              reply = "Meme service is unavailable right now. Try again shortly.";
+              reply = "Meme service is unavailable right now.";
             }
             break;
           }
@@ -754,34 +1025,136 @@ async function connectWhatsApp(phone, requestCode = false) {
             reply = targets.length
               ? `💞 *SPONGY LOVE METER*\n\n@${sender.split("@")[0]} + @${targets[0].split("@")[0]}\n\nCompatibility: *${percentage}%* ${percentage >= 75 ? "💕 Perfect match!" : percentage >= 40 ? "💗 There's potential!" : "😂 SPONGY needs to investigate!"}`
               : `💞 *SPONGY LOVE METER*\n\nCompatibility: *${percentage}%*`;
+
             replyMentions = targets.length ? [sender, ...targets] : [];
             break;
           }
 
-          case "anime": {
+          case "anime":
+          case "waifu": {
             try {
-              const data = await fetchJson("https://api.waifu.pics/sfw/neko");
-              if (data.url) {
-                await sendImage(sock, jid, message, data.url, "🍥 *SPONGY ANIME CORNER*");
-              } else {
-                reply = "No anime image found right now.";
-              }
-            } catch {
-              reply = "Anime image service is unavailable. Try again shortly.";
+              const category = command === "anime" ? "neko" : "waifu";
+              const item = await getNekosMedia(category);
+
+              await sendImage(
+                sock, jid, message, item.url,
+                command === "anime"
+                  ? "🍥 *SPONGY ANIME CORNER*"
+                  : "🌸 *WAIFU MODE ACTIVATED*"
+              );
+            } catch (error) {
+              console.error("Image provider error:", error.message);
+              reply = "Anime image service is unavailable right now.";
             }
             break;
           }
 
-          case "waifu": {
-            try {
-              const data = await fetchJson("https://api.waifu.pics/sfw/waifu");
-              if (data.url) {
-                await sendImage(sock, jid, message, data.url, "🌸 *WAIFU MODE ACTIVATED*");
-              } else {
-                reply = "No waifu image found right now.";
-              }
-            } catch {
-              reply = "Waifu image service is unavailable. Try again shortly.";
+          case "quiz": {
+            if (!isGroup) {
+              reply = "Use `.quiz` in a group to start a group quiz.";
+              break;
+            }
+
+            const quiz = pick(quizzes);
+            gameSessions.set(jid, {
+              type: "quiz",
+              answer: quiz.a,
+              expiresAt: Date.now() + 120000
+            });
+
+            reply = `🧠 *SPONGY QUIZ*\n\n${quiz.q}\n\nYou have 2 minutes to answer!`;
+            break;
+          }
+
+          case "riddle": {
+            if (!isGroup) {
+              reply = "Use `.riddle` in a group.";
+              break;
+            }
+
+            const riddle = pick(riddles);
+            gameSessions.set(jid, {
+              type: "riddle",
+              answer: riddle.a,
+              expiresAt: Date.now() + 120000
+            });
+
+            reply = `🧩 *SPONGY RIDDLE*\n\n${riddle.q}\n\nYou have 2 minutes!`;
+            break;
+          }
+
+          case "guessnumber": {
+            if (!isGroup) {
+              reply = "Use `.guessnumber` in a group.";
+              break;
+            }
+
+            const answer = Math.floor(Math.random() * 20) + 1;
+
+            gameSessions.set(jid, {
+              type: "guessnumber",
+              answer,
+              expiresAt: Date.now() + 120000
+            });
+
+            reply = "🎲 *GUESS THE NUMBER*\n\nI'm thinking of a number between 1 and 20. First correct answer wins!";
+            break;
+          }
+
+          case "rank": {
+            if (!isGroup) {
+              reply = "Use `.rank` in a group.";
+              break;
+            }
+
+            const target = getMentioned(message, args)[0] || sender;
+            const xp = group.xp[normalizeJid(target)] || 0;
+            const level = getLevel(xp);
+
+            reply = `🏆 *SPONGY MEMBER RANK*\n\nMember: @${target.split("@")[0]}\nXP: *${xp}*\nLevel: *${level}*`;
+            replyMentions = [target];
+            break;
+          }
+
+          case "top": {
+            if (!isGroup) {
+              reply = "Use `.top` in a group.";
+              break;
+            }
+
+            const ranking = Object.entries(group.xp)
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 10);
+
+            reply = ranking.length
+              ? "🏆 *SPONGY TOP MEMBERS*\n\n" +
+                ranking.map(([member, xp], index) =>
+                  `${index + 1}. @${member.split("@")[0]} — ${xp} XP (Level ${getLevel(xp)})`
+                ).join("\n")
+              : "Nobody has earned XP yet. Start chatting!";
+
+            replyMentions = ranking.map(([member]) => member);
+            break;
+          }
+
+          case "daily": {
+            if (!isGroup) {
+              reply = "Use `.daily` in a group.";
+              break;
+            }
+
+            const key = normalizeJid(sender);
+            const today = new Date().toISOString().slice(0, 10);
+
+            if (group.daily[key] === today) {
+              reply = "⏳ You've already claimed today's reward. Come back tomorrow!";
+            } else {
+              group.daily[key] = today;
+              const reward = 25 + Math.floor(Math.random() * 26);
+              addXP(group, sender, reward);
+              await saveDB(phone);
+
+              reply = `🎁 Daily reward claimed!\n\nYou received *${reward} XP*.`;
             }
             break;
           }
@@ -789,12 +1162,12 @@ async function connectWhatsApp(phone, requestCode = false) {
           case "about":
             reply =
               "╭━━━━━━━━━━━━━━━━━━━━━━╮\n" +
-              "       👑 *SPONGY V6* 👑\n" +
+              "       👑 *SPONGY V6.1* 👑\n" +
               "╰━━━━━━━━━━━━━━━━━━━━━━╯\n\n" +
               "Multipurpose WhatsApp bot\n" +
               "Entertainment • GIF reactions\n" +
-              "Group moderation • Anime\n" +
-              "Smart group tools\n\n" +
+              "Group security • Moderation\n" +
+              "XP • Games • Group tools\n\n" +
               "Created by 𝕷𝖔𝖗𝖉 𝕾𝖕𝖔𝖓𝖌𝖊𝕭𝖔𝖇";
             break;
 
@@ -811,6 +1184,32 @@ async function connectWhatsApp(phone, requestCode = false) {
               `Active sessions: ${sessions.size}`;
             break;
 
+          case "system":
+            if (!isOwner(sender)) {
+              reply = "⛔ Owner only.";
+            } else {
+              reply =
+                `⚙️ *SPONGY SYSTEM*\n\n` +
+                `Version: ${VERSION}\n` +
+                `Node: ${process.version}\n` +
+                `Uptime: ${Math.floor(process.uptime())} seconds\n` +
+                `Sessions: ${sessions.size}\n` +
+                `Memory: ${Math.round(process.memoryUsage().rss / 1024 / 1024)} MB\n` +
+                `Maintenance: ${maintenanceMode ? "ON" : "OFF"}`;
+            }
+            break;
+
+          case "maintenance":
+            if (!isOwner(sender)) {
+              reply = "⛔ Owner only.";
+            } else if (!["on", "off"].includes(args[0]?.toLowerCase())) {
+              reply = "Usage: .maintenance on/off";
+            } else {
+              maintenanceMode = args[0].toLowerCase() === "on";
+              reply = `🔧 Maintenance mode is now ${maintenanceMode ? "ON" : "OFF"}.`;
+            }
+            break;
+
           case "id":
             reply = `💳 *CHAT ID*\n${jid}\n\n*YOUR ID*\n${sender}`;
             break;
@@ -820,70 +1219,188 @@ async function connectWhatsApp(phone, requestCode = false) {
           if (command === "settings") {
             reply = [
               "⚙️ *SPONGY GROUP SETTINGS*",
-              `Anti-link: ${config.antilink ? "ON ✅" : "OFF ❌"}`,
-              `Anti-spam: ${config.antispam ? "ON ✅" : "OFF ❌"}`,
-              `Welcome: ${config.welcome ? "ON ✅" : "OFF ❌"}`,
+              `Anti-link: ${group.antilink ? "ON ✅" : "OFF ❌"}`,
+              `Anti-spam: ${group.antispam ? "ON ✅" : "OFF ❌"}`,
+              `Anti-bug: ${group.antibug ? "ON ✅" : "OFF ❌"}`,
+              `Anti-number-bug: ${group.antinumberbug ? "ON ✅" : "OFF ❌"}`,
+              `Anti-flood: ${group.antiflood ? "ON ✅" : "OFF ❌"}`,
+              `Anti-raid: ${group.antiraid ? "ON ✅" : "OFF ❌"}`,
+              `Anti-demote: ${group.antidemote ? "ON ✅" : "OFF ❌"}`,
+              `Welcome: ${group.welcome ? "ON ✅" : "OFF ❌"}`,
               "",
-              `Rules: ${config.rules}`
+              `Rules: ${group.rules}`
             ].join("\n");
           }
 
-          if (["antilink", "antispam", "welcome"].includes(command)) {
-            const { admin } = await isGroupAdmin(sock, jid, sender, true);
+          const toggles = [
+            "antilink", "antispam", "welcome", "antibug",
+            "antinumberbug", "antiflood", "antiraid"
+          ];
 
-            if (!admin && !message.key.fromMe) {
+          if (toggles.includes(command)) {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
               reply = "⛔ Only group admins can change these settings.";
             } else if (!["on", "off"].includes(args[0]?.toLowerCase())) {
               reply = `Usage: .${command} on/off`;
             } else {
-              config[command] = args[0].toLowerCase() === "on";
-              await saveSettings(phone);
-              reply = `✅ *${command}* is now ${config[command] ? "ON" : "OFF"}.`;
+              group[command] = args[0].toLowerCase() === "on";
+              await saveDB(phone);
+              reply = `✅ *${command}* is now ${group[command] ? "ON" : "OFF"}.`;
+            }
+          }
+
+          if (command === "antidemote") {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
+              reply = "⛔ Only group admins can change anti-demote.";
+            } else if (args[0]?.toLowerCase() === "status") {
+              reply = `🛡️ Anti-demote: *${group.antidemote ? "ON" : "OFF"}*\nProtection period: 14 days after promotion.`;
+            } else if (!["on", "off"].includes(args[0]?.toLowerCase())) {
+              reply = "Usage: .antidemote on/off/status";
+            } else {
+              group.antidemote = args[0].toLowerCase() === "on";
+              await saveDB(phone);
+              reply = `🛡️ Anti-demote is now ${group.antidemote ? "ON" : "OFF"}.`;
             }
           }
 
           if (command === "setwelcome") {
-            const { admin } = await isGroupAdmin(sock, jid, sender, true);
-
-            if (!admin && !message.key.fromMe) {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
               reply = "⛔ Only group admins can change the welcome message.";
             } else if (!args.length) {
               reply = "Usage: .setwelcome Welcome {name} to {group}";
             } else {
-              config.welcomeText = args.join(" ");
-              await saveSettings(phone);
+              group.welcomeText = args.join(" ");
+              await saveDB(phone);
               reply = "✅ Welcome message updated.";
             }
           }
 
           if (command === "rules") {
-            reply = `📜 *GROUP RULES*\n\n${config.rules}`;
+            reply = `📜 *GROUP RULES*\n\n${group.rules}`;
           }
 
           if (command === "setrules") {
-            const { admin } = await isGroupAdmin(sock, jid, sender, true);
-
-            if (!admin && !message.key.fromMe) {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
               reply = "⛔ Only group admins can change the rules.";
             } else if (!args.length) {
               reply = "Usage: .setrules Write your group rules";
             } else {
-              config.rules = args.join(" ");
-              await saveSettings(phone);
+              group.rules = args.join(" ");
+              await saveDB(phone);
               reply = "✅ Group rules updated.";
             }
           }
 
-          if (command === "admins") {
+          if (command === "groupid") {
+            reply = `🆔 *GROUP ID*\n\n${jid}`;
+          }
+
+          if (command === "groupinfo") {
+            try {
+              const metadata = await getGroupMetadata(sock, jid, true);
+              const admins = metadata.participants.filter(p => p.admin).length;
+
+              reply =
+                `📋 *GROUP INFORMATION*\n\n` +
+                `Name: ${metadata.subject || "Unknown"}\n` +
+                `Members: ${metadata.participants.length}\n` +
+                `Admins: ${admins}\n` +
+                `Group ID: ${jid}\n` +
+                `Description: ${metadata.desc || "No description"}`;
+            } catch {
+              reply = "Couldn't retrieve group information.";
+            }
+          }
+
+          if (command === "setname") {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
+              reply = "⛔ Only group admins can change the group name.";
+            } else if (!args.length) {
+              reply = "Usage: .setname New group name";
+            } else if (!(await requireBotAdmin(sock, jid))) {
+              reply = "SPONGY must be a group admin.";
+            } else {
+              try {
+                await sock.groupUpdateSubject(jid, args.join(" "));
+                metadataCache.delete(jid);
+                reply = "✅ Group name updated.";
+              } catch {
+                reply = "Couldn't update the group name.";
+              }
+            }
+          }
+
+          if (command === "setdesc") {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
+              reply = "⛔ Only group admins can change the description.";
+            } else if (!args.length) {
+              reply = "Usage: .setdesc New group description";
+            } else if (!(await requireBotAdmin(sock, jid))) {
+              reply = "SPONGY must be a group admin.";
+            } else {
+              try {
+                await sock.groupUpdateDescription(jid, args.join(" "));
+                metadataCache.delete(jid);
+                reply = "✅ Group description updated.";
+              } catch {
+                reply = "Couldn't update the group description.";
+              }
+            }
+          }
+
+          if (command === "poll") {
+            const sections = text.slice(PREFIX.length + command.length).split("|").map(s => s.trim()).filter(Boolean);
+
+            if (sections.length < 3) {
+              reply = "Usage: .poll Question | Option 1 | Option 2";
+            } else if (!(await requireAdmin(sock, jid, sender, message))) {
+              reply = "⛔ Only group admins can create polls.";
+            } else {
+              try {
+                await sock.sendMessage(jid, {
+                  poll: {
+                    name: sections[0],
+                    values: sections.slice(1, 13),
+                    selectableCount: 1
+                  }
+                }, { quoted: message });
+              } catch (error) {
+                reply = `Couldn't create the poll: ${error.message}`;
+              }
+            }
+          }
+
+          if (command === "groupmute" || command === "groupunmute") {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
+              reply = "⛔ Only group admins can change group messaging permissions.";
+            } else if (!(await requireBotAdmin(sock, jid))) {
+              reply = "SPONGY must be a group admin.";
+            } else {
+              try {
+                const mode = command === "groupmute" ? "announcement" : "not_announcement";
+                await sock.groupSettingUpdate(jid, mode);
+
+                group.raidLock = command === "groupmute";
+                await saveDB(phone);
+
+                reply = command === "groupmute"
+                  ? "🔒 Group muted. Only admins can send messages."
+                  : "🔓 Group unmuted. Everyone can send messages.";
+              } catch (error) {
+                reply = `Couldn't change group permissions: ${error.message}`;
+              }
+            }
+          }
+
+          if (command === "admins" || command === "tagadmins") {
             try {
               const metadata = await getGroupMetadata(sock, jid, true);
               const admins = metadata.participants.filter(p => p.admin);
               const mentions = admins.map(p => p.id);
 
-              reply = `👑 *GROUP ADMINS*\n\n${
-                admins.map(p => `• @${p.id.split("@")[0]}`).join("\n") ||
-                "No admins found."
-              }`;
+              reply = admins.length
+                ? `👑 *GROUP ADMINS*\n\n${admins.map(p => `• @${p.id.split("@")[0]}`).join("\n")}`
+                : "No admins found.";
 
               replyMentions = mentions;
             } catch {
@@ -892,9 +1409,7 @@ async function connectWhatsApp(phone, requestCode = false) {
           }
 
           if (command === "tagall") {
-            const { admin } = await isGroupAdmin(sock, jid, sender, true);
-
-            if (!admin && !message.key.fromMe) {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
               reply = "⛔ Only group admins can use tagall.";
             } else {
               try {
@@ -902,9 +1417,7 @@ async function connectWhatsApp(phone, requestCode = false) {
                 const participants = metadata.participants.map(p => p.id);
 
                 await sendReply(
-                  sock,
-                  jid,
-                  message,
+                  sock, jid, message,
                   `📢 *ATTENTION EVERYONE!*\n\n${participants.map(p => `@${p.split("@")[0]}`).join(" ")}`,
                   { mentions: participants }
                 );
@@ -915,13 +1428,9 @@ async function connectWhatsApp(phone, requestCode = false) {
           }
 
           if (["kick", "ban", "promote", "demote"].includes(command)) {
-            const { admin } = await isGroupAdmin(sock, jid, sender, true);
-            const { admin: botAdmin } =
-              await isGroupAdmin(sock, jid, sock.user?.id, true);
-
-            if (!admin && !message.key.fromMe) {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
               reply = "⛔ Only group admins can use this command.";
-            } else if (!botAdmin) {
+            } else if (!(await requireBotAdmin(sock, jid))) {
               reply = "⚠️ SPONGY must be a group admin first.";
             } else {
               const targets = getMentioned(message, args);
@@ -936,6 +1445,13 @@ async function connectWhatsApp(phone, requestCode = false) {
 
                   await sock.groupParticipantsUpdate(jid, targets, action);
 
+                  if (command === "promote") {
+                    for (const target of targets) {
+                      group.protectedAdmins[normalizeJid(target)] = Date.now();
+                    }
+                    await saveDB(phone);
+                  }
+
                   reply = command === "ban"
                     ? "✅ Member removed. WhatsApp group removal is not a permanent platform ban."
                     : `✅ *${command.toUpperCase()}* completed.`;
@@ -947,97 +1463,88 @@ async function connectWhatsApp(phone, requestCode = false) {
           }
 
           if (command === "del") {
-            const { admin } = await isGroupAdmin(sock, jid, sender, true);
-            const context = getContextInfo(message);
-
-            if (!admin && !message.key.fromMe) {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
               reply = "⛔ Only group admins can delete messages.";
-            } else if (!context.stanzaId) {
-              reply = "Reply to a message with .del to delete it.";
             } else {
-              const quotedParticipant = context.participant || "";
-              const ownMessage =
-                sameJid(quotedParticipant, sock.user?.id) ||
-                sameJid(quotedParticipant, sock.user?.lid);
+              const context = getContextInfo(message);
 
-              try {
-                await sock.sendMessage(jid, {
-                  delete: {
-                    remoteJid: jid,
-                    fromMe: ownMessage,
-                    id: context.stanzaId,
-                    participant: quotedParticipant || undefined
-                  }
-                });
-              } catch {
-                reply = "⚠️ I couldn't delete that message. Check my admin permissions.";
+              if (!context.stanzaId) {
+                reply = "Reply to a message with .del to delete it.";
+              } else {
+                const quotedParticipant = context.participant || "";
+                const ownMessage =
+                  sameJid(quotedParticipant, sock.user?.id) ||
+                  sameJid(quotedParticipant, sock.user?.lid);
+
+                try {
+                  await sock.sendMessage(jid, {
+                    delete: {
+                      remoteJid: jid,
+                      fromMe: ownMessage,
+                      id: context.stanzaId,
+                      participant: quotedParticipant || undefined
+                    }
+                  });
+                } catch {
+                  reply = "⚠️ I couldn't delete that message. Check my admin permissions.";
+                }
               }
             }
           }
 
-          if (command === "warn") {
-            const { admin } = await isGroupAdmin(sock, jid, sender, true);
-
-            if (!admin && !message.key.fromMe) {
-              reply = "⛔ Only group admins can issue warnings.";
+          if (command === "warn" || command === "resetwarns" || command === "clearwarns") {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
+              reply = "⛔ Only group admins can manage warnings.";
             } else {
               const targets = getMentioned(message, args);
 
               if (!targets.length) {
                 reply = "Mention a member or reply to their message.";
               } else {
-                const key = `${jid}:${normalizeJid(targets[0])}`;
-                const count = (warnings.get(key) || 0) + 1;
-                warnings.set(key, count);
+                const key = normalizeJid(targets[0]);
 
-                replyMentions = targets;
-                reply =
-                  `⚠️ @${targets[0].split("@")[0]} has received a warning.\n` +
-                  `Warnings: *${count}/3*` +
-                  (count >= 3 ? "\n🚨 Warning limit reached. An admin should review this member." : "");
+                if (command === "warn") {
+                  group.warnings[key] = (group.warnings[key] || 0) + 1;
+                  const count = group.warnings[key];
+
+                  reply = `⚠️ @${targets[0].split("@")[0]} has received a warning.\nWarnings: *${count}/3*`;
+                  replyMentions = targets;
+                } else {
+                  delete group.warnings[key];
+                  reply = "✅ Warnings cleared.";
+                }
+
+                await saveDB(phone);
               }
             }
           }
 
-          if (command === "resetwarns") {
-            const { admin } = await isGroupAdmin(sock, jid, sender, true);
+          if (command === "warnlist") {
+            const entries = Object.entries(group.warnings);
 
-            if (!admin && !message.key.fromMe) {
-              reply = "⛔ Only group admins can reset warnings.";
-            } else {
-              const targets = getMentioned(message, args);
+            reply = entries.length
+              ? "⚠️ *GROUP WARNING LIST*\n\n" +
+                entries.map(([member, count]) => `@${member.split("@")[0]} — ${count} warning(s)`).join("\n")
+              : "There are no recorded warnings.";
 
-              if (!targets.length) {
-                reply = "Mention the member whose warnings should be reset.";
-              } else {
-                warnings.delete(`${jid}:${normalizeJid(targets[0])}`);
-                reply = "✅ Warnings reset.";
-              }
-            }
+            replyMentions = entries.map(([member]) => member);
           }
 
           if (["mute", "tempmute", "unmute", "muted"].includes(command)) {
-            const { admin } = await isGroupAdmin(sock, jid, sender, true);
-            const { admin: botAdmin } =
-              await isGroupAdmin(sock, jid, sock.user?.id, true);
-
-            if (!admin && !message.key.fromMe) {
+            if (!(await requireAdmin(sock, jid, sender, message))) {
               reply = "⛔ Only group admins can use mute commands.";
-            } else if (!botAdmin) {
+            } else if (!(await requireBotAdmin(sock, jid))) {
               reply = "⚠️ SPONGY must be a group admin to manage muted members.";
             } else if (command === "muted") {
               const now = Date.now();
               const entries = [];
 
-              for (const [key, value] of mutedMembers.entries()) {
-                if (!key.startsWith(`${phone}:${jid}:`)) continue;
-
+              for (const [member, value] of Object.entries(group.mutes)) {
                 if (value.expiresAt && now >= value.expiresAt) {
-                  mutedMembers.delete(key);
+                  delete group.mutes[member];
                   continue;
                 }
 
-                const member = key.split(":").slice(2).join(":");
                 const expiry = value.expiresAt
                   ? `until ${new Date(value.expiresAt).toLocaleString()}`
                   : "indefinitely";
@@ -1045,17 +1552,13 @@ async function connectWhatsApp(phone, requestCode = false) {
                 entries.push(`• @${member.split("@")[0]} — ${expiry}`);
               }
 
-              await saveMutes(phone);
+              await saveDB(phone);
 
               reply = entries.length
                 ? `🔇 *MUTED MEMBERS*\n\n${entries.join("\n")}`
                 : "There are no currently muted members.";
-              replyMentions = entries.length
-                ? entries.map(line => {
-                    const number = line.match(/@([^ ]+)/)?.[1];
-                    return number ? `${number}@s.whatsapp.net` : null;
-                  }).filter(Boolean)
-                : [];
+
+              replyMentions = Object.keys(group.mutes);
             } else {
               const targets = getMentioned(message, args);
 
@@ -1068,8 +1571,8 @@ async function connectWhatsApp(phone, requestCode = false) {
                 if (targetInfo.admin) {
                   reply = "⚠️ I won't mute a group admin.";
                 } else if (command === "unmute") {
-                  mutedMembers.delete(muteKey(phone, jid, target));
-                  await saveMutes(phone);
+                  delete group.mutes[muteKey(target)];
+                  await saveDB(phone);
                   reply = `🔊 @${target.split("@")[0]} has been unmuted.`;
                   replyMentions = [target];
                 } else {
@@ -1080,19 +1583,19 @@ async function connectWhatsApp(phone, requestCode = false) {
                     const duration = parseDuration(durationText);
 
                     if (!duration) {
-                      reply = "Use a valid duration, for example: .tempmute @user 10m, 1h or 1d. Maximum: 30 days.";
+                      reply = "Use .tempmute @user 10m, 1h or 1d. Maximum: 30 days.";
                     } else {
                       expiresAt = Date.now() + duration;
                     }
                   }
 
                   if (command === "mute" || expiresAt) {
-                    mutedMembers.set(muteKey(phone, jid, target), {
+                    group.mutes[muteKey(target)] = {
                       expiresAt,
                       createdAt: Date.now()
-                    });
+                    };
 
-                    await saveMutes(phone);
+                    await saveDB(phone);
 
                     reply = command === "mute"
                       ? `🔇 @${target.split("@")[0]} has been muted until an admin uses .unmute.`
@@ -1111,7 +1614,7 @@ async function connectWhatsApp(phone, requestCode = false) {
             sock,
             jid,
             message,
-            `👑 *SPONGY V6*\n\n${reply}`,
+            `👑 *SPONGY V6.1*\n\n${reply}`,
             replyMentions.length ? { mentions: replyMentions } : {}
           );
         }
@@ -1172,7 +1675,7 @@ const server = http.createServer(async (request, response) => {
       service: "WhatsApp Bot",
       status: "online",
       version: VERSION,
-      message: "Welcome to SPONGY V6! 👑",
+      message: "Welcome to SPONGY V6.1! 👑",
       endpoints: {
         homepage: "/",
         health: "/health",
@@ -1187,7 +1690,8 @@ const server = http.createServer(async (request, response) => {
       service: "SPONGY WhatsApp",
       version: VERSION,
       uptime: Math.floor(process.uptime()),
-      activeSessions: sessions.size
+      activeSessions: sessions.size,
+      maintenance: maintenanceMode
     });
   }
 
